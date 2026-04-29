@@ -136,25 +136,31 @@ Get a consistency label at compile time — no deployment needed.
 </div>
 
 <div class="slide">
-<h2>Unresolved Flags → Labels</h2>
+<h2>Nondet Flags: Unresolved → Failure</h2>
 <table>
 <tr><th>Situation</th><th>Result</th></tr>
-<tr><td><code>ordering_nondet</code> at non-commutative fold <span class="dim">(only via assume_ordering — type system prevents otherwise)</span></td><td class="red">INCONSISTENT</td></tr>
-<tr><td><code>retry_nondet</code> at non-idempotent fold <span class="dim">(only via assume_retries — type system prevents otherwise)</span></td><td class="red">INCONSISTENT</td></tr>
-<tr><td><code>batch_nondet</code> at sink (unresolved)</td><td style="color:#ffa726;">LOCAL</td></tr>
-<tr><td><code>ordering_nondet</code> resolved by commutative fold</td><td class="green">CONVERGENT_LATTICE (c+i) or CONVERGENT_MULTISET (c only)</td></tr>
-<tr><td><code>retry_nondet</code> resolved by idempotent fold</td><td class="green">CONVERGENT_LATTICE (c+i) or CONVERGENT_SET (i only)</td></tr>
-<tr><td><code>batch_nondet</code> resolved by scan</td><td class="green">SEQ_CONSISTENT (scan preserves sequence)</td></tr>
-<tr><td>No flags + c+i fold in path</td><td class="green">CONVERGENT_LATTICE</td></tr>
-<tr><td>No flags + c-only fold (ExactlyOnce input)</td><td class="green">CONVERGENT_MULTISET</td></tr>
-<tr><td>No flags + TotalOrder+ExactlyOnce output</td><td class="green">SEQ_CONSISTENT</td></tr>
+<tr><td><code>ordering_nondet</code> at non-commutative fold <span class="dim">(only via assume_ordering)</span></td><td class="red">INCONSISTENT</td></tr>
+<tr><td><code>retry_nondet</code> at non-idempotent fold <span class="dim">(only via assume_retries)</span></td><td class="red">INCONSISTENT</td></tr>
+<tr><td><code>batch_nondet</code> unresolved at sink</td><td style="color:#ffa726;">LOCAL</td></tr>
 </table>
-<pre style="margin-top:20px;">final = if INCONSISTENT       → INCONSISTENT
+<pre style="margin-top:30px;">final = if INCONSISTENT       → INCONSISTENT
         if batch_nondet       → LOCAL
         else                  → min(max_level_cap, sink_type_level)</pre>
 </div>
 
 <div class="slide">
+<h2>Nondet Flags: Resolved → Convergence</h2>
+<table>
+<tr><th>Situation</th><th>Result</th></tr>
+<tr><td><code>ordering_nondet</code> resolved by commutative fold</td><td class="green">CONVERGENT_LATTICE (c+i) or CONVERGENT_MULTISET (c only)</td></tr>
+<tr><td><code>retry_nondet</code> resolved by idempotent fold</td><td class="green">CONVERGENT_LATTICE (c+i) or CONVERGENT_SET (i only)</td></tr>
+<tr><td><code>batch_nondet</code> resolved by scan</td><td class="green">SEQ_CONSISTENT</td></tr>
+<tr><td>No flags + c+i fold in path</td><td class="green">CONVERGENT_LATTICE</td></tr>
+<tr><td>No flags + c-only fold (ExactlyOnce input)</td><td class="green">CONVERGENT_MULTISET</td></tr>
+<tr><td>No flags + TotalOrder+ExactlyOnce output</td><td class="green">SEQ_CONSISTENT</td></tr>
+</table>
+<p style="margin-top:25px;" class="dim">The algebraic property of the fold determines the convergence guarantee.</p>
+</div>
 <h2>Example: Local KVS → INCONSISTENT</h2>
 <pre>
 source → merge_unordered → <span class="red">assume_ordering(nondet!())</span>
