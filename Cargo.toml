@@ -12,3 +12,5 @@ clap = { version = "4", features = ["derive"] }
 [dev-dependencies]
 hydro_lang = { path = "/Users/jmhwork/code/calm/hydro/hydro_lang", features = ["deploy", "viz", "sim"] }
 stageleft = "0.13.2"
+futures = "0.3"
+tokio = { version = "1", features = ["full"] }

@@ -14,12 +14,21 @@ pub struct OperatorRule {
 
 #[derive(Deserialize, Debug)]
 pub struct Phase2 {
+    /// Effect on ordering_nondet: "clear", "fail", or absent (propagate)
+    #[serde(default)]
+    pub ordering_nondet: Option<String>,
+    /// Effect on retry_nondet: "clear", "fail", or absent (propagate)
+    #[serde(default)]
+    pub retry_nondet: Option<String>,
+    /// Effect on batch_nondet: "clear", "fail", or absent (propagate)
     #[serde(default)]
     pub batch_nondet: Option<String>,
-    #[serde(default)]
-    pub custom: Option<String>,
+    /// Cap max_level
     #[serde(default)]
     pub cap_level: Option<String>,
+    /// Custom logic identifier (only "nondet" for ObserveNonDet)
+    #[serde(default)]
+    pub custom: Option<String>,
 }
 
 pub type RuleTable = HashMap<String, OperatorRule>;

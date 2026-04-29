@@ -160,8 +160,8 @@ sort:                { action: discharge, condition: bounded_input }
 
 # ─── Scan (clears batch_nondet — associative by definition) ──────────────────
 
-scan:                { action: recurse, phase2: { batch_nondet: clear } }
-scan_async_blocking: { action: recurse, phase2: { batch_nondet: clear } }
+scan:                { action: recurse, phase2: { ordering_nondet: fail, retry_nondet: fail, batch_nondet: clear } }
+scan_async_blocking: { action: recurse, phase2: { ordering_nondet: fail, retry_nondet: fail, batch_nondet: clear } }
 
 # ─── ObserveNonDet (sets flags based on type strengthening) ──────────────────
 

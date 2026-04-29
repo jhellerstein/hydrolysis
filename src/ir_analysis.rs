@@ -241,15 +241,40 @@ fn analyze_node<'a>(node: &'a HydroNode, cy: &Cycles, sh: &SharedIndex<'a>, rule
         _ => Proof::at(node, "unknown_action", &rule.action),
     };
 
-    // Phase 2 effects
+    // Phase 2: apply nondet effects from rules
     if let Some(p2) = &rule.phase2 {
-        match p2.batch_nondet.as_deref() {
-            Some("clear") => { proof.batch_nondet = false; }
+        // ordering_nondet
+        match p2.ordering_nondet.as_deref() {
+            Some("clear") => { proof.ordering_nondet = false; }
+            Some("fail") if proof.ordering_nondet => {
+                proof.inconsistent = true;
+                proof.inconsistent_reason = Some(format!("{}: ordering nondeterminism upstream (not commutative)", op));
+            }
             _ => {}
         }
+        // retry_nondet
+        match p2.retry_nondet.as_deref() {
+            Some("clear") => { proof.retry_nondet = false; }
+            Some("fail") if proof.retry_nondet => {
+                proof.inconsistent = true;
+                proof.inconsistent_reason = Some(format!("{}: retry nondeterminism upstream (not idempotent)", op));
+            }
+            _ => {}
+        }
+        // batch_nondet
+        match p2.batch_nondet.as_deref() {
+            Some("clear") => { proof.batch_nondet = false; }
+            Some("fail") if proof.batch_nondet => {
+                proof.inconsistent = true;
+                proof.inconsistent_reason = Some(format!("{}: batch nondeterminism upstream (not associative)", op));
+            }
+            _ => {}
+        }
+        // Custom: ObserveNonDet
         if p2.custom.as_deref() == Some("nondet") {
             apply_observe_nondet(&mut proof, node);
         }
+        // Level cap
         if let Some(cap) = &p2.cap_level {
             proof = proof.cap(parse_level(cap));
         }

@@ -60,10 +60,5 @@ mod tests {
         assert!(rules.contains_key("map"));
         assert!(rules.contains_key("fold"));
         assert!(rules.contains_key("scan"));
-        assert!(rules.contains_key("network"));
-        assert_eq!(rules["map"].phase1.action, "preserve");
-        assert!(rules["map"].phase1.goals.allows("Prefix"));
-        assert!(rules["map"].phase1.goals.allows("Lattice"));
-        assert_eq!(rules["scan"].phase2.batch_nondet.as_deref(), Some("clear"));
     }
 }

@@ -1568,11 +1568,13 @@ name = "hydro-coord"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "futures",
  "hydro_lang",
  "serde",
  "serde_json",
  "serde_yaml",
  "stageleft",
+ "tokio",
 ]
 
 [[package]]
