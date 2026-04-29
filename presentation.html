@@ -82,16 +82,21 @@ This talk focuses on the <em>middle layer</em> &mdash; what it checks and why.</
 </div>
 
 <div class="slide">
-<h2>Hydro's Stream Type System</h2>
-<p style="margin-bottom:20px;">Every stream carries three type-level properties:</p>
+<h2>Hydro&rsquo;s Live Collection Type System</h2>
+<p style="margin-bottom:15px;">Hydro programs compose <em>live collections</em> &mdash; asynchronous, distributed data:</p>
+<p style="margin-bottom:20px; font-size:1.1em;">
+<code>Stream</code> &bull; <code>Singleton</code> &bull; <code>Optional</code> &bull;
+<code>KeyedStream</code> &bull; <code>KeyedSingleton</code>
+</p>
+<p style="margin-bottom:15px;">Each carries three type-level properties:</p>
 <pre>Stream&lt;T, Location, <em>Boundedness</em>, <em>Ordering</em>, <em>Retry</em>&gt;</pre>
-<table style="margin-top:30px;">
+<table style="margin-top:20px;">
 <tr><th>Property</th><th>Values</th><th>Meaning</th></tr>
 <tr><td>Ordering</td><td><code>TotalOrder</code> / <code>NoOrder</code></td><td>Are elements in a deterministic sequence?</td></tr>
 <tr><td>Retry</td><td><code>ExactlyOnce</code> / <code>AtLeastOnce</code></td><td>Can elements be duplicated?</td></tr>
 <tr><td>Boundedness</td><td><code>Bounded</code> / <code>Unbounded</code></td><td>Is the collection complete (tick-local)?</td></tr>
 </table>
-<p style="margin-top:20px;" class="dim">These propagate through the dataflow and constrain what operators are allowed.</p>
+<p style="margin-top:15px;" class="dim">These propagate through the dataflow and constrain what operators are allowed.</p>
 </div>
 
 <div class="slide">
