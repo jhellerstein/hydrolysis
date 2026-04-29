@@ -68,6 +68,24 @@ This talk focuses on the <em>middle layer</em> &mdash; what it checks and why.</
 </div>
 
 <div class="slide">
+<h2>Future Monotonicity</h2>
+<p style="margin-bottom:25px; font-size:1.2em;">
+A program is <em>future-monotone</em> if: as input history extends, outputs only grow in some partial order.
+</p>
+<p style="margin-bottom:20px;">Hydro supports four default partial orders for outputs:</p>
+<table>
+<tr><th>Order</th><th>Growth rule</th><th>Example</th></tr>
+<tr><td><strong>Prefix</strong></td><td>Output is a growing deterministic sequence</td><td>Transaction log</td></tr>
+<tr><td><strong>Multiset inclusion</strong></td><td>Elements only accumulate (with multiplicity)</td><td>Event stream (ExactlyOnce)</td></tr>
+<tr><td><strong>Set inclusion</strong></td><td>Elements only accumulate (duplicates collapsed)</td><td>Membership set</td></tr>
+<tr><td><strong>Lattice</strong></td><td>Value only grows under &le; (user-defined join)</td><td>CRDT counter, max-register</td></tr>
+</table>
+<p style="margin-top:25px;">If a program is future-monotone under one of these orders,
+it admits a <em>coordination-free</em> implementation &mdash; replicas can operate independently.</p>
+</div>
+
+
+<div class="slide">
 <h2>Consistency Labels</h2>
 <table>
 <tr><th>Label</th><th>Guarantee</th></tr>
