@@ -1,0 +1,240 @@
+# Coordination Analysis Rules
+# 
+# Each operator has:
+#   phase1: which goals it preserves or discharges
+#   phase2: effects on batch_nondet and max_level
+#
+# Goals: Prefix, MultisetInclusion, SetInclusion, Lattice
+# Levels: SeqConsistent, PerKeySeq, ConvergentMultiset, ConvergentSet, ConvergentLattice, Local, Inconsistent
+#
+# Phase 1 actions:
+#   discharge: proof succeeds here (source/bounded input)
+#   preserve: passes goal through to input(s)
+#   fail: proof fails
+#
+# Phase 1 conditions:
+#   goals: list of goals this operator preserves (others fail)
+#   condition: optional condition for discharge (e.g. "bounded_input", "total_order_input")
+#
+# Phase 2 actions:
+#   batch_nondet: set | clear | propagate | none
+#   cap_level: optional level cap
+
+# ─── Sources ──────────────────────────────────────────────────────────────────
+
+source:
+  phase1: { action: discharge }
+  phase2: {}
+
+singleton_source:
+  phase1: { action: discharge }
+  phase2: {}
+
+external_input:
+  phase1: { action: discharge }
+  phase2: {}
+
+counter:
+  phase1: { action: discharge }
+  phase2: {}
+
+# ─── Passthrough ──────────────────────────────────────────────────────────────
+
+cast:
+  phase1: { action: preserve, goals: all }
+  phase2: {}
+
+begin_atomic:
+  phase1: { action: preserve, goals: all }
+  phase2: {}
+
+end_atomic:
+  phase1: { action: preserve, goals: all }
+  phase2: {}
+
+yield_concat:
+  phase1: { action: preserve, goals: all }
+  phase2: {}
+
+# ─── Shared nodes ────────────────────────────────────────────────────────────
+
+tee:
+  phase1: { action: preserve, goals: all, follow: shared }
+  phase2: {}
+
+partition:
+  phase1: { action: preserve, goals: all, follow: shared }
+  phase2: {}
+
+# ─── Element-wise ────────────────────────────────────────────────────────────
+
+map:
+  phase1: { action: preserve, goals: all }
+  phase2: {}
+
+flat_map:
+  phase1: { action: preserve, goals: all }
+  phase2: {}
+
+flat_map_stream_blocking:
+  phase1: { action: preserve, goals: all }
+  phase2: {}
+
+filter:
+  phase1: { action: preserve, goals: all }
+  phase2: {}
+
+filter_map:
+  phase1: { action: preserve, goals: all }
+  phase2: {}
+
+inspect:
+  phase1: { action: preserve, goals: all }
+  phase2: {}
+
+# ─── Order-sensitive ─────────────────────────────────────────────────────────
+
+enumerate:
+  phase1: { action: preserve, goals: [SetInclusion, MultisetInclusion] }
+  phase2: {}
+
+unique:
+  phase1: { action: preserve, goals: [SetInclusion, MultisetInclusion] }
+  phase2: {}
+
+resolve_futures:
+  phase1: { action: preserve, goals: [SetInclusion, MultisetInclusion] }
+  phase2: {}
+
+resolve_futures_blocking:
+  phase1: { action: preserve, goals: [SetInclusion, MultisetInclusion] }
+  phase2: {}
+
+resolve_futures_ordered:
+  phase1: { action: preserve, goals: [SetInclusion, MultisetInclusion] }
+  phase2: {}
+
+# ─── Tick-boundary ───────────────────────────────────────────────────────────
+
+defer_tick:
+  phase1: { action: preserve, goals: [SetInclusion, MultisetInclusion, Lattice] }
+  phase2: {}
+
+# ─── Sort ────────────────────────────────────────────────────────────────────
+
+sort:
+  phase1: { action: discharge, condition: bounded_input }
+  phase2: {}
+
+# ─── Scan (associative by definition) ────────────────────────────────────────
+
+scan:
+  phase1: { action: preserve, goals: [SetInclusion, MultisetInclusion], goals_if_total_order_input: [Prefix] }
+  phase2: { batch_nondet: clear }
+
+scan_async_blocking:
+  phase1: { action: preserve, goals: [SetInclusion, MultisetInclusion], goals_if_total_order_input: [Prefix] }
+  phase2: { batch_nondet: clear }
+
+# ─── Fold/Reduce ─────────────────────────────────────────────────────────────
+# These are handled by custom logic due to algebraic property checks.
+# Rules:
+#   - bounded input: discharge (any goal)
+#   - unbounded + c+i: discharge, cap ConvergentLattice, propagate batch_nondet
+#   - unbounded + c only + ExactlyOnce: discharge, cap ConvergentMultiset, propagate batch_nondet
+#   - otherwise: fail
+
+fold:
+  phase1: { action: custom_fold }
+  phase2: { batch_nondet: propagate }
+
+fold_keyed:
+  phase1: { action: custom_fold }
+  phase2: { batch_nondet: propagate }
+
+reduce:
+  phase1: { action: custom_fold }
+  phase2: { batch_nondet: propagate }
+
+reduce_keyed:
+  phase1: { action: custom_fold }
+  phase2: { batch_nondet: propagate }
+
+reduce_keyed_watermark:
+  phase1: { action: custom_fold }
+  phase2: { batch_nondet: propagate }
+
+# ─── Batch ───────────────────────────────────────────────────────────────────
+
+batch:
+  phase1: { action: preserve, goals: [SetInclusion, MultisetInclusion], goals_if_total_order_input: [Prefix] }
+  phase2: {}
+
+# ─── ObserveNonDet ───────────────────────────────────────────────────────────
+# Custom logic:
+#   - trusted=true: no effect
+#   - KeyedStream→Stream: cap PerKeySeq
+#   - Unbounded→Bounded: set batch_nondet
+#   - otherwise (ordering assertion): no effect
+
+observe_nondet:
+  phase1: { action: preserve, goals: all }
+  phase2: { action: custom_nondet }
+
+# ─── Network ────────────────────────────────────────────────────────────────
+# Custom logic:
+#   - cross-location to cluster + non-SetInclusion: discharge
+#   - otherwise: preserve if TotalOrder allows Prefix, else SetInclusion/MultisetInclusion only
+
+network:
+  phase1: { action: custom_network }
+  phase2: {}
+
+# ─── Chain ───────────────────────────────────────────────────────────────────
+# - bounded first: preserve all goals
+# - unbounded first: preserve SetInclusion/MultisetInclusion only
+
+chain:
+  phase1: { action: custom_chain }
+  phase2: {}
+
+chain_first:
+  phase1: { action: custom_chain }
+  phase2: {}
+
+# ─── Join/CrossProduct ───────────────────────────────────────────────────────
+
+join:
+  phase1: { action: preserve, goals: [SetInclusion, MultisetInclusion], inputs: both }
+  phase2: {}
+
+cross_product:
+  phase1: { action: preserve, goals: [SetInclusion, MultisetInclusion], inputs: both }
+  phase2: {}
+
+# ─── JoinHalf/JoinBounded ───────────────────────────────────────────────────
+# Right must be bounded; left preserves any goal
+
+join_half:
+  phase1: { action: preserve, goals: all, condition: right_bounded, inputs: left_only }
+  phase2: {}
+
+join_bounded:
+  phase1: { action: preserve, goals: all, condition: right_bounded, inputs: left_only }
+  phase2: {}
+
+# ─── CrossSingleton ──────────────────────────────────────────────────────────
+
+cross_singleton:
+  phase1: { action: preserve, goals: [Prefix, SetInclusion, MultisetInclusion], inputs: custom_cross_singleton }
+  phase2: {}
+
+# ─── Difference/AntiJoin ─────────────────────────────────────────────────────
+
+difference:
+  phase1: { action: preserve, goals: [SetInclusion, MultisetInclusion], condition: neg_bounded, inputs: pos_only }
+  phase2: {}
+
+anti_join:
+  phase1: { action: preserve, goals: [SetInclusion, MultisetInclusion], condition: neg_bounded, inputs: pos_only }
+  phase2: {}

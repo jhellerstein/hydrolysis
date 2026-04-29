@@ -1,13 +1,40 @@
+#![allow(dead_code)]
 //! Deserialization types mirroring Hydro's IR.
 //!
 //! These types match the JSON produced by `BuiltFlow::ir_json()` from
 //! hydro_lang with `pr/serializable-ir`.
 
-use std::collections::HashMap;
 use serde::Deserialize;
 
 /// Top-level IR: a list of roots (sinks).
 pub type HydroIr = Vec<HydroRoot>;
+
+/// Shared node reference (Tee/Partition). Serialized as either:
+/// - `{"$shared": id, "node": <HydroNode>}` (first occurrence)
+/// - `{"$shared_ref": id}` (subsequent references)
+#[derive(Debug)]
+pub struct SharedNode {
+    pub id: u64,
+    pub node: Option<Box<HydroNode>>,
+}
+
+impl<'de> Deserialize<'de> for SharedNode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let v: serde_json::Value = Deserialize::deserialize(deserializer)?;
+        if let Some(id) = v.get("$shared_ref").and_then(|v| v.as_u64()) {
+            Ok(SharedNode { id, node: None })
+        } else if let Some(id) = v.get("$shared").and_then(|v| v.as_u64()) {
+            let node = v.get("node")
+                .map(|n| serde_json::from_value::<HydroNode>(n.clone()))
+                .transpose()
+                .map_err(serde::de::Error::custom)?
+                .map(Box::new);
+            Ok(SharedNode { id, node })
+        } else {
+            Err(serde::de::Error::custom("expected $shared or $shared_ref"))
+        }
+    }
+}
 
 #[derive(Deserialize, Debug)]
 pub enum HydroRoot {
@@ -84,7 +111,7 @@ impl HydroRoot {
 pub enum HydroNode {
     Placeholder,
     Source { source: serde_json::Value, metadata: Metadata },
-    SingletonSource { value: String, metadata: Metadata },
+    SingletonSource { value: String, #[serde(default)] first_tick_only: bool, metadata: Metadata },
     CycleSource { cycle_id: usize, metadata: Metadata },
     ExternalInput { metadata: Metadata, #[serde(flatten)] _rest: serde_json::Value },
     Counter { input: Box<HydroNode>, metadata: Metadata, #[serde(flatten)] _rest: serde_json::Value },
@@ -96,9 +123,9 @@ pub enum HydroNode {
     YieldConcat { inner: Box<HydroNode>, metadata: Metadata },
     Batch { inner: Box<HydroNode>, metadata: Metadata },
 
-    // Shared
-    Tee { inner: u64, metadata: Metadata },
-    Partition { inner: u64, metadata: Metadata, #[serde(flatten)] _rest: serde_json::Value },
+    // Shared (serialized as {"$shared": id, "node": ...} or {"$shared_ref": id})
+    Tee { inner: SharedNode, metadata: Metadata },
+    Partition { inner: SharedNode, metadata: Metadata, #[serde(flatten)] _rest: serde_json::Value },
 
     // Nondet
     ObserveNonDet { inner: Box<HydroNode>, trusted: bool, metadata: Metadata },
@@ -124,17 +151,19 @@ pub enum HydroNode {
     Chain { first: Box<HydroNode>, second: Box<HydroNode>, metadata: Metadata },
     ChainFirst { first: Box<HydroNode>, second: Box<HydroNode>, metadata: Metadata },
     Join { left: Box<HydroNode>, right: Box<HydroNode>, metadata: Metadata },
+    JoinHalf { left: Box<HydroNode>, right: Box<HydroNode>, metadata: Metadata },
+    JoinBounded { left: Box<HydroNode>, right: Box<HydroNode>, metadata: Metadata },
     CrossProduct { left: Box<HydroNode>, right: Box<HydroNode>, metadata: Metadata },
     CrossSingleton { left: Box<HydroNode>, right: Box<HydroNode>, metadata: Metadata },
     Difference { pos: Box<HydroNode>, neg: Box<HydroNode>, metadata: Metadata },
     AntiJoin { pos: Box<HydroNode>, neg: Box<HydroNode>, metadata: Metadata },
 
     // Aggregation
-    Fold { init: String, acc: String, input: Box<HydroNode>, metadata: Metadata },
-    FoldKeyed { init: String, acc: String, input: Box<HydroNode>, metadata: Metadata },
-    Reduce { f: String, input: Box<HydroNode>, metadata: Metadata },
-    ReduceKeyed { f: String, input: Box<HydroNode>, metadata: Metadata },
-    ReduceKeyedWatermark { f: String, input: Box<HydroNode>, watermark: Box<HydroNode>, metadata: Metadata },
+    Fold { init: String, acc: String, input: Box<HydroNode>, #[serde(default)] is_commutative: bool, #[serde(default)] is_idempotent: bool, #[serde(default)] is_associative: bool, metadata: Metadata },
+    FoldKeyed { init: String, acc: String, input: Box<HydroNode>, #[serde(default)] is_commutative: bool, #[serde(default)] is_idempotent: bool, #[serde(default)] is_associative: bool, metadata: Metadata },
+    Reduce { f: String, input: Box<HydroNode>, #[serde(default)] is_commutative: bool, #[serde(default)] is_idempotent: bool, #[serde(default)] is_associative: bool, metadata: Metadata },
+    ReduceKeyed { f: String, input: Box<HydroNode>, #[serde(default)] is_commutative: bool, #[serde(default)] is_idempotent: bool, #[serde(default)] is_associative: bool, metadata: Metadata },
+    ReduceKeyedWatermark { f: String, input: Box<HydroNode>, watermark: Box<HydroNode>, #[serde(default)] is_commutative: bool, #[serde(default)] is_idempotent: bool, #[serde(default)] is_associative: bool, metadata: Metadata },
     Scan { init: String, acc: String, input: Box<HydroNode>, metadata: Metadata },
     ScanAsyncBlocking { init: String, acc: String, input: Box<HydroNode>, metadata: Metadata },
 
@@ -181,6 +210,8 @@ impl HydroNode {
             | HydroNode::Chain { metadata, .. }
             | HydroNode::ChainFirst { metadata, .. }
             | HydroNode::Join { metadata, .. }
+            | HydroNode::JoinHalf { metadata, .. }
+            | HydroNode::JoinBounded { metadata, .. }
             | HydroNode::CrossProduct { metadata, .. }
             | HydroNode::CrossSingleton { metadata, .. }
             | HydroNode::Difference { metadata, .. }
@@ -228,6 +259,8 @@ impl HydroNode {
             HydroNode::Chain { .. } => "chain",
             HydroNode::ChainFirst { .. } => "chain_first",
             HydroNode::Join { .. } => "join",
+            HydroNode::JoinHalf { .. } => "join_half",
+            HydroNode::JoinBounded { .. } => "join_bounded",
             HydroNode::CrossProduct { .. } => "cross_product",
             HydroNode::CrossSingleton { .. } => "cross_singleton",
             HydroNode::Difference { .. } => "difference",
@@ -240,6 +273,19 @@ impl HydroNode {
             HydroNode::Scan { .. } => "scan",
             HydroNode::ScanAsyncBlocking { .. } => "scan_async_blocking",
             HydroNode::Network { .. } => "network",
+        }
+    }
+
+    pub fn algebraic_properties(&self) -> (bool, bool, bool) {
+        match self {
+            HydroNode::Fold { is_commutative, is_idempotent, is_associative, .. }
+            | HydroNode::FoldKeyed { is_commutative, is_idempotent, is_associative, .. }
+            | HydroNode::Reduce { is_commutative, is_idempotent, is_associative, .. }
+            | HydroNode::ReduceKeyed { is_commutative, is_idempotent, is_associative, .. }
+            | HydroNode::ReduceKeyedWatermark { is_commutative, is_idempotent, is_associative, .. } => {
+                (*is_commutative, *is_idempotent, *is_associative)
+            }
+            _ => (false, false, false),
         }
     }
 }
@@ -255,15 +301,31 @@ pub struct Metadata {
 
 #[derive(Deserialize, Debug)]
 pub struct OpMetadata {
+    pub span: Option<String>,
     pub cpu_usage: Option<f64>,
     pub network_recv_cpu_usage: Option<f64>,
     pub id: Option<usize>,
 }
 
 #[derive(Deserialize, Debug, Clone)]
+pub struct ExternalPortId(pub usize);
+
+#[derive(Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LocationKey {
+    pub idx: u32,
+    pub version: u32,
+}
+
+impl std::fmt::Display for LocationKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}v{}", self.idx, self.version)
+    }
+}
+
+#[derive(Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
 pub enum LocationId {
-    Process(usize),
-    Cluster(usize),
+    Process(LocationKey),
+    Cluster(LocationKey),
     Tick(usize, Box<LocationId>),
     Atomic(Box<LocationId>),
 }
@@ -345,6 +407,15 @@ impl CollectionKind {
     pub fn is_total_order(&self) -> bool {
         self.order() == Some(&StreamOrder::TotalOrder)
     }
+
+    pub fn is_exactly_once(&self) -> bool {
+        match self {
+            CollectionKind::Stream { retry, .. } => *retry == StreamRetry::ExactlyOnce,
+            CollectionKind::KeyedStream { value_retry, .. } => *value_retry == StreamRetry::ExactlyOnce,
+            // Singletons/Optionals don't have retry semantics — treat as exactly-once
+            _ => true,
+        }
+    }
 }
 
 #[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -360,7 +431,7 @@ pub enum StreamRetry { ExactlyOnce, AtLeastOnce }
 pub enum SingletonBoundKind { Bounded, Unbounded, Monotonic }
 
 #[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
-pub enum KeyedSingletonBoundKind { Bounded, Unbounded }
+pub enum KeyedSingletonBoundKind { Bounded, Unbounded, MonotonicValue, BoundedValue }
 
 #[derive(Deserialize, Debug, Clone)]
 pub enum NetworkingInfo {

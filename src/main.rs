@@ -1,5 +1,7 @@
+#![allow(dead_code, clippy::collapsible_if)]
 mod ir;
 mod ir_analysis;
+mod rules;
 mod report;
 
 use std::io::Read;
@@ -16,6 +18,14 @@ struct Cli {
     /// Input file (serialized IR JSON). Use "-" or omit for stdin.
     #[arg(default_value = "-")]
     input: String,
+
+    /// Output as JSON instead of human-readable summary.
+    #[arg(long)]
+    json: bool,
+
+    /// Show proof trace for each sink (why it got its label).
+    #[arg(long, short)]
+    verbose: bool,
 }
 
 fn main() {
@@ -34,9 +44,26 @@ fn main() {
 
     let report = ir_analysis::analyze(&ir);
 
-    eprintln!("Coordination Analysis Report:");
-    report.print_summary();
+    if cli.json {
+        let out = serde_json::to_string_pretty(&report).expect("failed to serialize report");
+        println!("{out}");
+    } else {
+        report.print_summary(cli.verbose);
+    }
+}
 
-    let json_out = serde_json::to_string_pretty(&report).expect("failed to serialize report");
-    println!("{json_out}");
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn rules_load() {
+        let rules = crate::rules::load_rules();
+        assert!(rules.contains_key("map"));
+        assert!(rules.contains_key("fold"));
+        assert!(rules.contains_key("scan"));
+        assert!(rules.contains_key("network"));
+        assert_eq!(rules["map"].phase1.action, "preserve");
+        assert!(rules["map"].phase1.goals.allows("Prefix"));
+        assert!(rules["map"].phase1.goals.allows("Lattice"));
+        assert_eq!(rules["scan"].phase2.batch_nondet.as_deref(), Some("clear"));
+    }
 }
