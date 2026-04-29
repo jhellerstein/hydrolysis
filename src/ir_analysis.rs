@@ -225,12 +225,7 @@ fn prove<'a>(node: &'a HydroNode, goal: &Goal, cy: &Cycles, sh: &SharedIndex<'a>
             // Recurse into inputs based on rule
             prove_inputs(node, goal, cy, sh, rules, &rule.phase1)
         }
-        "custom_fold" => prove_fold(node, goal, cy, sh, rules),
-        "custom_nondet" | _ if rule.phase1.action == "preserve" && rule.phase2.action.as_deref() == Some("custom_nondet") => {
-            // ObserveNonDet: preserve all goals, custom phase2
-            let inner = first_input(node).unwrap();
-            prove(inner, goal, cy, sh, rules).preserved_at(node)
-        }
+        "algebraic" => prove_algebraic(node, goal, cy, sh, rules),
         "custom_network" => prove_network(node, goal, cy, sh, rules),
         "custom_chain" => prove_chain(node, goal, cy, sh, rules),
         _ => Proof::fail_at(node, &format!("unknown action: {}", rule.phase1.action)),
@@ -310,6 +305,18 @@ fn check_condition(cond: &str, node: &HydroNode) -> bool {
     }
 }
 
+fn parse_level(s: &str) -> Level {
+    match s {
+        "SeqConsistent" => Level::SeqConsistent,
+        "PerKeySeq" => Level::PerKeySeq,
+        "ConvergentMultiset" => Level::ConvergentMultiset,
+        "ConvergentSet" => Level::ConvergentSet,
+        "ConvergentLattice" => Level::ConvergentLattice,
+        "Local" => Level::Local,
+        _ => Level::SeqConsistent,
+    }
+}
+
 fn apply_phase2(proof: &mut Proof, node: &HydroNode, phase2: &rules::Phase2Rule) {
     // batch_nondet effects
     match phase2.batch_nondet.as_deref() {
@@ -319,7 +326,7 @@ fn apply_phase2(proof: &mut Proof, node: &HydroNode, phase2: &rules::Phase2Rule)
     }
 
     // Custom nondet logic for ObserveNonDet
-    if phase2.action.as_deref() == Some("custom_nondet") {
+    if phase2.custom.as_deref() == Some("nondet") {
         if let HydroNode::ObserveNonDet { inner, trusted, .. } = node {
             if !trusted {
                 let is_key_interleave =
@@ -337,42 +344,50 @@ fn apply_phase2(proof: &mut Proof, node: &HydroNode, phase2: &rules::Phase2Rule)
         }
     }
 
-    // cap_level
     if let Some(cap) = &phase2.cap_level {
-        let level = match cap.as_str() {
-            "ConvergentLattice" => Level::ConvergentLattice,
-            "ConvergentMultiset" => Level::ConvergentMultiset,
-            "ConvergentSet" => Level::ConvergentSet,
-            "PerKeySeq" => Level::PerKeySeq,
-            _ => Level::SeqConsistent,
-        };
-        proof.max_level = proof.max_level.min(level);
+        proof.max_level = proof.max_level.min(parse_level(cap));
     }
 }
 
 // ─── Custom operator logic ───────────────────────────────────────────────────
 
-fn prove_fold<'a>(node: &'a HydroNode, goal: &Goal, cy: &Cycles, sh: &SharedIndex<'a>, rules: &RuleTable) -> Proof {
+fn prove_algebraic<'a>(node: &'a HydroNode, goal: &Goal, cy: &Cycles, sh: &SharedIndex<'a>, rules: &RuleTable) -> Proof {
     let input = first_input(node).unwrap();
     let (c, i, _) = node.algebraic_properties();
+    let op = node.operator_name();
+    let alg = rules.get(op).and_then(|r| r.algebraic.as_ref())
+        .expect("algebraic rules missing for operator");
 
-    if input.metadata().collection_kind.is_bounded() {
-        Proof::ok_at(node, "bounded input")
+    let case = if input.metadata().collection_kind.is_bounded() {
+        &alg.bounded
     } else if c && i {
-        let input_proof = prove(input, goal, cy, sh, rules);
-        let mut p = Proof::ok_at(node, "c+i fold").cap(Level::ConvergentLattice);
-        p.batch_nondet = input_proof.batch_nondet;
-        p
+        &alg.unbounded_ci
     } else if c && input.metadata().collection_kind.is_exactly_once() {
-        let input_proof = prove(input, goal, cy, sh, rules);
-        let mut p = Proof::ok_at(node, "commutative fold on ExactlyOnce").cap(Level::ConvergentMultiset);
-        p.batch_nondet = input_proof.batch_nondet;
-        p
+        &alg.unbounded_c_exactlyonce
     } else {
-        let mut missing = Vec::new();
-        if !c { missing.push("commutative"); }
-        if !i { missing.push("idempotent"); }
-        Proof::fail_at(node, &format!("unbounded fold missing proof: {}", missing.join(", ")))
+        &alg.unbounded_fail
+    };
+
+    match case.action.as_str() {
+        "discharge" => {
+            let mut p = Proof::ok_at(node, &format!("{op}: {}", case.reason.as_deref().unwrap_or("discharged")));
+            if let Some(cap) = &case.cap_level {
+                p = p.cap(parse_level(cap));
+            }
+            if case.batch_nondet.as_deref() == Some("propagate") {
+                let input_proof = prove(input, goal, cy, sh, rules);
+                p.batch_nondet = input_proof.batch_nondet;
+            }
+            p
+        }
+        "fail" => {
+            let mut missing = Vec::new();
+            if !c { missing.push("commutative"); }
+            if !i { missing.push("idempotent"); }
+            let reason = format!("{}: {}", case.reason.as_deref().unwrap_or("failed"), missing.join(", "));
+            Proof::fail_at(node, &reason)
+        }
+        _ => Proof::fail_at(node, "unknown algebraic action"),
     }
 }
 

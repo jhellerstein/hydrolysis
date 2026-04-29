@@ -1,26 +1,80 @@
+# ═══════════════════════════════════════════════════════════════════════════════
 # Coordination Analysis Rules
-# 
-# Each operator has:
-#   phase1: which goals it preserves or discharges
-#   phase2: effects on batch_nondet and max_level
+# ═══════════════════════════════════════════════════════════════════════════════
 #
-# Goals: Prefix, MultisetInclusion, SetInclusion, Lattice
-# Levels: SeqConsistent, PerKeySeq, ConvergentMultiset, ConvergentSet, ConvergentLattice, Local, Inconsistent
+# This file is the SINGLE SOURCE OF TRUTH for the coordination analysis.
+# It defines how each operator affects the monotonicity proof (Phase 1) and
+# the consistency level (Phase 2).
 #
-# Phase 1 actions:
-#   discharge: proof succeeds here (source/bounded input)
-#   preserve: passes goal through to input(s)
-#   fail: proof fails
+# ─── CONSISTENCY LABELS (strongest to weakest) ────────────────────────────────
 #
-# Phase 1 conditions:
-#   goals: list of goals this operator preserves (others fail)
-#   condition: optional condition for discharge (e.g. "bounded_input", "total_order_input")
+#   SEQ_CONSISTENT       All replicas produce prefixes of the same sequence
+#   PER_KEY_SEQ          Per key, all replicas produce prefixes of the same sequence
+#   CONVERGENT_MULTISET  All replicas converge to the same multiset (ExactlyOnce)
+#   CONVERGENT_SET       All replicas converge to the same set
+#   CONVERGENT_LATTICE   All replicas converge under a custom lattice order
+#   LOCAL                Each replica is future-monotone, but replicas may diverge
+#   INCONSISTENT         Proof failed — not future-monotone
 #
-# Phase 2 actions:
-#   batch_nondet: set | clear | propagate | none
-#   cap_level: optional level cap
+# ─── TWO-PHASE ANALYSIS ──────────────────────────────────────────────────────
+#
+# Phase 1 (monotonicity proof):
+#   The type system handles ordering/retry nondeterminism:
+#     - NoOrder stream → requires SetInclusion/MultisetInclusion goal
+#     - AtLeastOnce → requires SetInclusion (not MultisetInclusion)
+#     - TotalOrder + ExactlyOnce → can use Prefix
+#   Each operator either preserves the goal, discharges (proof succeeds), or fails.
+#
+# Phase 2 (consistency level):
+#   Two properties tracked:
+#     batch_nondet: set by ObserveNonDet on batch boundaries → LOCAL if unresolved
+#     max_level: capped by certain operators (e.g. c+i fold → CONVERGENT_LATTICE)
+#   Only scan clears batch_nondet (associative by definition).
+#   Folds propagate batch_nondet from their input.
+#
+# ─── GOAL COMPATIBILITY ──────────────────────────────────────────────────────
+#
+#   Prefix:            requires TotalOrder at batch/scan/network boundaries
+#   MultisetInclusion: requires ExactlyOnce retry semantics
+#   SetInclusion:      always compatible
+#   Lattice:           requires Singleton or KeyedSingleton collection kind
+#
+# ─── FINAL LABEL ─────────────────────────────────────────────────────────────
+#
+#   if !proof_passed  → INCONSISTENT
+#   if batch_nondet   → LOCAL
+#   else              → min(max_level, goal_level(goal))
+#
+#   goal_level: Prefix→SEQ_CONSISTENT, MultisetInclusion→CONVERGENT_MULTISET,
+#               SetInclusion→CONVERGENT_SET, Lattice→CONVERGENT_LATTICE
+#
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# RULE FORMAT:
+#
+#   phase1:
+#     action: discharge | preserve | fail
+#     goals: all | [list of goals preserved]  (for preserve)
+#     goals_if_total_order_input: [extra goals when input is TotalOrder]
+#     condition: bounded_input | right_bounded | neg_bounded  (must be true)
+#     inputs: single | both | left_only | pos_only | custom_cross_singleton
+#     follow: shared  (for tee/partition — follow shared subtree)
+#
+#   phase2:
+#     batch_nondet: clear | set | propagate  (default: none)
+#     cap_level: level name  (caps max_level)
+#     custom: nondet  (for ObserveNonDet special logic)
+#
+#   For fold/reduce, algebraic properties determine behavior:
+#     algebraic:
+#       bounded: discharge (any goal)
+#       unbounded_ci: discharge, cap CONVERGENT_LATTICE, propagate batch_nondet
+#       unbounded_c_exactlyonce: discharge, cap CONVERGENT_MULTISET, propagate batch_nondet
+#       unbounded_fail: fail with missing properties message
+#
+# ═══════════════════════════════════════════════════════════════════════════════
 
-# ─── Sources ──────────────────────────────────────────────────────────────────
+# ─── Sources (always discharge) ──────────────────────────────────────────────
 
 source:
   phase1: { action: discharge }
@@ -38,7 +92,7 @@ counter:
   phase1: { action: discharge }
   phase2: {}
 
-# ─── Passthrough ──────────────────────────────────────────────────────────────
+# ─── Passthrough (preserve all goals, no phase2 effect) ──────────────────────
 
 cast:
   phase1: { action: preserve, goals: all }
@@ -56,7 +110,7 @@ yield_concat:
   phase1: { action: preserve, goals: all }
   phase2: {}
 
-# ─── Shared nodes ────────────────────────────────────────────────────────────
+# ─── Shared nodes (follow shared subtree) ────────────────────────────────────
 
 tee:
   phase1: { action: preserve, goals: all, follow: shared }
@@ -66,7 +120,7 @@ partition:
   phase1: { action: preserve, goals: all, follow: shared }
   phase2: {}
 
-# ─── Element-wise ────────────────────────────────────────────────────────────
+# ─── Element-wise (preserve all goals — monotone under any partial order) ────
 
 map:
   phase1: { action: preserve, goals: all }
@@ -92,7 +146,7 @@ inspect:
   phase1: { action: preserve, goals: all }
   phase2: {}
 
-# ─── Order-sensitive ─────────────────────────────────────────────────────────
+# ─── Order-sensitive (may reorder — only set/multiset goals) ─────────────────
 
 enumerate:
   phase1: { action: preserve, goals: [SetInclusion, MultisetInclusion] }
@@ -114,19 +168,19 @@ resolve_futures_ordered:
   phase1: { action: preserve, goals: [SetInclusion, MultisetInclusion] }
   phase2: {}
 
-# ─── Tick-boundary ───────────────────────────────────────────────────────────
+# ─── Tick boundary (not prefix-safe — elements may be delayed) ───────────────
 
 defer_tick:
   phase1: { action: preserve, goals: [SetInclusion, MultisetInclusion, Lattice] }
   phase2: {}
 
-# ─── Sort ────────────────────────────────────────────────────────────────────
+# ─── Sort (only meaningful on bounded input) ─────────────────────────────────
 
 sort:
   phase1: { action: discharge, condition: bounded_input }
   phase2: {}
 
-# ─── Scan (associative by definition) ────────────────────────────────────────
+# ─── Scan (associative by definition — the ONLY operator that clears batch_nondet)
 
 scan:
   phase1: { action: preserve, goals: [SetInclusion, MultisetInclusion], goals_if_total_order_input: [Prefix] }
@@ -136,63 +190,89 @@ scan_async_blocking:
   phase1: { action: preserve, goals: [SetInclusion, MultisetInclusion], goals_if_total_order_input: [Prefix] }
   phase2: { batch_nondet: clear }
 
-# ─── Fold/Reduce ─────────────────────────────────────────────────────────────
-# These are handled by custom logic due to algebraic property checks.
-# Rules:
-#   - bounded input: discharge (any goal)
-#   - unbounded + c+i: discharge, cap ConvergentLattice, propagate batch_nondet
-#   - unbounded + c only + ExactlyOnce: discharge, cap ConvergentMultiset, propagate batch_nondet
-#   - otherwise: fail
+# ─── Fold/Reduce (algebraic properties determine behavior) ───────────────────
+#
+# Bounded input: discharges (tick-local, complete data).
+# Unbounded + commutative + idempotent: lattice convergence.
+#   The c+i fold produces a value that grows under lattice order.
+#   Caps to CONVERGENT_LATTICE. Propagates batch_nondet (fold is NOT associative).
+# Unbounded + commutative only + ExactlyOnce: multiset convergence.
+#   Caps to CONVERGENT_MULTISET. Propagates batch_nondet.
+# Otherwise: fails (needs algebraic proofs).
 
 fold:
-  phase1: { action: custom_fold }
-  phase2: { batch_nondet: propagate }
+  phase1: { action: algebraic }
+  phase2: {}
+  algebraic:
+    bounded: { action: discharge }
+    unbounded_ci: { action: discharge, cap_level: ConvergentLattice, batch_nondet: propagate }
+    unbounded_c_exactlyonce: { action: discharge, cap_level: ConvergentMultiset, batch_nondet: propagate }
+    unbounded_fail: { action: fail, reason: "unbounded fold missing proof" }
 
 fold_keyed:
-  phase1: { action: custom_fold }
-  phase2: { batch_nondet: propagate }
+  phase1: { action: algebraic }
+  phase2: {}
+  algebraic:
+    bounded: { action: discharge }
+    unbounded_ci: { action: discharge, cap_level: ConvergentLattice, batch_nondet: propagate }
+    unbounded_c_exactlyonce: { action: discharge, cap_level: ConvergentMultiset, batch_nondet: propagate }
+    unbounded_fail: { action: fail, reason: "unbounded fold missing proof" }
 
 reduce:
-  phase1: { action: custom_fold }
-  phase2: { batch_nondet: propagate }
+  phase1: { action: algebraic }
+  phase2: {}
+  algebraic:
+    bounded: { action: discharge }
+    unbounded_ci: { action: discharge, cap_level: ConvergentLattice, batch_nondet: propagate }
+    unbounded_c_exactlyonce: { action: discharge, cap_level: ConvergentMultiset, batch_nondet: propagate }
+    unbounded_fail: { action: fail, reason: "unbounded fold missing proof" }
 
 reduce_keyed:
-  phase1: { action: custom_fold }
-  phase2: { batch_nondet: propagate }
+  phase1: { action: algebraic }
+  phase2: {}
+  algebraic:
+    bounded: { action: discharge }
+    unbounded_ci: { action: discharge, cap_level: ConvergentLattice, batch_nondet: propagate }
+    unbounded_c_exactlyonce: { action: discharge, cap_level: ConvergentMultiset, batch_nondet: propagate }
+    unbounded_fail: { action: fail, reason: "unbounded fold missing proof" }
 
 reduce_keyed_watermark:
-  phase1: { action: custom_fold }
-  phase2: { batch_nondet: propagate }
+  phase1: { action: algebraic }
+  phase2: {}
+  algebraic:
+    bounded: { action: discharge }
+    unbounded_ci: { action: discharge, cap_level: ConvergentLattice, batch_nondet: propagate }
+    unbounded_c_exactlyonce: { action: discharge, cap_level: ConvergentMultiset, batch_nondet: propagate }
+    unbounded_fail: { action: fail, reason: "unbounded fold missing proof" }
 
-# ─── Batch ───────────────────────────────────────────────────────────────────
+# ─── Batch (tick boundary — preserves if input ordering allows) ──────────────
 
 batch:
   phase1: { action: preserve, goals: [SetInclusion, MultisetInclusion], goals_if_total_order_input: [Prefix] }
   phase2: {}
 
-# ─── ObserveNonDet ───────────────────────────────────────────────────────────
-# Custom logic:
-#   - trusted=true: no effect
-#   - KeyedStream→Stream: cap PerKeySeq
-#   - Unbounded→Bounded: set batch_nondet
-#   - otherwise (ordering assertion): no effect
+# ─── ObserveNonDet (the ONLY source of nondeterminism) ───────────────────────
+#
+# trusted=true: no effect (user assertion, not real nondet)
+# KeyedStream→Stream: caps to PER_KEY_SEQ (key interleaving)
+# Unbounded→Bounded: sets batch_nondet (batch boundaries differ across replicas)
+# Otherwise (ordering assertion, e.g. assume_ordering): no effect
 
 observe_nondet:
   phase1: { action: preserve, goals: all }
-  phase2: { action: custom_nondet }
+  phase2: { custom: nondet }
 
-# ─── Network ────────────────────────────────────────────────────────────────
-# Custom logic:
-#   - cross-location to cluster + non-SetInclusion: discharge
-#   - otherwise: preserve if TotalOrder allows Prefix, else SetInclusion/MultisetInclusion only
+# ─── Network ─────────────────────────────────────────────────────────────────
+# Cross-location to cluster + non-set goal: discharge (cluster members independent)
+# Otherwise: preserve if output ordering allows the goal
 
 network:
   phase1: { action: custom_network }
   phase2: {}
 
-# ─── Chain ───────────────────────────────────────────────────────────────────
-# - bounded first: preserve all goals
-# - unbounded first: preserve SetInclusion/MultisetInclusion only
+# ─── Chain/ChainFirst ─────────────────────────────────────────────────────────
+# Bounded first: both branches preserve any goal
+# Unbounded first: only SetInclusion/MultisetInclusion (can't guarantee ordering)
 
 chain:
   phase1: { action: custom_chain }
@@ -202,7 +282,7 @@ chain_first:
   phase1: { action: custom_chain }
   phase2: {}
 
-# ─── Join/CrossProduct ───────────────────────────────────────────────────────
+# ─── Join/CrossProduct (symmetric — both inputs must prove goal) ──────────────
 
 join:
   phase1: { action: preserve, goals: [SetInclusion, MultisetInclusion], inputs: both }
@@ -212,8 +292,7 @@ cross_product:
   phase1: { action: preserve, goals: [SetInclusion, MultisetInclusion], inputs: both }
   phase2: {}
 
-# ─── JoinHalf/JoinBounded ───────────────────────────────────────────────────
-# Right must be bounded; left preserves any goal
+# ─── JoinHalf/JoinBounded (asymmetric — right bounded, left preserves) ───────
 
 join_half:
   phase1: { action: preserve, goals: all, condition: right_bounded, inputs: left_only }
@@ -229,7 +308,7 @@ cross_singleton:
   phase1: { action: preserve, goals: [Prefix, SetInclusion, MultisetInclusion], inputs: custom_cross_singleton }
   phase2: {}
 
-# ─── Difference/AntiJoin ─────────────────────────────────────────────────────
+# ─── Difference/AntiJoin (neg must be bounded for monotonicity) ──────────────
 
 difference:
   phase1: { action: preserve, goals: [SetInclusion, MultisetInclusion], condition: neg_bounded, inputs: pos_only }
