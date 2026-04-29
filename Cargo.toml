@@ -8,3 +8,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
 clap = { version = "4", features = ["derive"] }
+
+[dev-dependencies]
+hydro_lang = { path = "/Users/jmhwork/code/calm/hydro/hydro_lang", features = ["deploy", "viz", "sim"] }
+stageleft = "0.13.2"
