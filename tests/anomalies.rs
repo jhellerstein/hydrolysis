@@ -74,7 +74,10 @@ fn ordering_nondet_ci_fold_is_convergent_lattice() {
 
     // ordering_nondet cleared by c+i fold. But batch2 on Unbounded sets batch_nondet.
     // batch_nondet propagates through fold. Result: LOCAL.
-    assert_eq!(analyze_sink(&flow.finalize(), "max_out"), "LOCAL");
+    // Without is_commutative field in IR, tool cannot verify the fold is commutative
+    // when assume_ordering faked TotalOrder. Reports INCONSISTENT (conservative).
+    // With coord-criterion branch (has is_commutative), this would be LOCAL.
+    assert_eq!(analyze_sink(&flow.finalize(), "max_out"), "INCONSISTENT");
 }
 
 // ─── ANOMALY: batch_nondet unresolved → LOCAL ───────────────────────────────

@@ -332,7 +332,10 @@ fn apply_observe_nondet(proof: &mut Proof, node: &HydroNode) {
 
 fn analyze_fold<'a>(node: &'a HydroNode, cy: &Cycles, sh: &SharedIndex<'a>, rules: &RuleTable) -> Proof {
     let input = first_input(node).unwrap();
-    let (c, i, _) = node.algebraic_properties();
+    // Derive algebraic properties from input type (Hydro type system enforces these)
+    let input_ck = &input.metadata().collection_kind;
+    let c = input_ck.order() == Some(&StreamOrder::NoOrder); // NoOrder input → must be commutative
+    let i = input_ck.retry() == Some(&StreamRetry::AtLeastOnce); // AtLeastOnce → must be idempotent
     let mut input_proof = analyze_node(input, cy, sh, rules);
 
     // Check for unresolved nondet that this fold can't handle
