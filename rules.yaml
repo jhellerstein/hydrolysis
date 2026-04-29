@@ -2,318 +2,199 @@
 # Coordination Analysis Rules
 # ═══════════════════════════════════════════════════════════════════════════════
 #
-# This file is the SINGLE SOURCE OF TRUTH for the coordination analysis.
-# It defines how each operator affects the monotonicity proof (Phase 1) and
-# the consistency level (Phase 2).
+# ─── CONSISTENCY ANOMALIES ────────────────────────────────────────────────────
 #
-# ─── CONSISTENCY LABELS (strongest to weakest) ────────────────────────────────
+# A consistency anomaly occurs when nondeterminism reaches an operator that
+# cannot tolerate it, causing different replicas to diverge.
 #
-#   SEQ_CONSISTENT       All replicas produce prefixes of the same sequence
-#   PER_KEY_SEQ          Per key, all replicas produce prefixes of the same sequence
-#   CONVERGENT_MULTISET  All replicas converge to the same multiset (ExactlyOnce)
-#   CONVERGENT_SET       All replicas converge to the same set
-#   CONVERGENT_LATTICE   All replicas converge under a custom lattice order
-#   LOCAL                Each replica is future-monotone, but replicas may diverge
-#   INCONSISTENT         Proof failed — not future-monotone
+# There are three kinds of nondeterminism:
+#   1. Ordering:     elements arrive in different orders on different replicas
+#   2. Multiplicity: elements are duplicated differently on different replicas
+#   3. Batching:     elements are grouped into different ticks on different replicas
 #
-# ─── TWO-PHASE ANALYSIS ──────────────────────────────────────────────────────
+# And three matching algebraic properties that resolve them:
+#   1. Commutativity: tolerates ordering nondeterminism
+#   2. Idempotency:   tolerates multiplicity nondeterminism
+#   3. Associativity: tolerates batching nondeterminism (scan only)
 #
-# Phase 1 (monotonicity proof):
-#   The type system handles ordering/retry nondeterminism:
-#     - NoOrder stream → requires SetInclusion/MultisetInclusion goal
-#     - AtLeastOnce → requires SetInclusion (not MultisetInclusion)
-#     - TotalOrder + ExactlyOnce → can use Prefix
-#   Each operator either preserves the goal, discharges (proof succeeds), or fails.
+# ─── WHAT HYDRO'S TYPE SYSTEM PREVENTS ────────────────────────────────────────
 #
-# Phase 2 (consistency level):
-#   Two properties tracked:
-#     batch_nondet: set by ObserveNonDet on batch boundaries → LOCAL if unresolved
-#     max_level: capped by certain operators (e.g. c+i fold → CONVERGENT_LATTICE)
-#   Only scan clears batch_nondet (associative by definition).
-#   Folds propagate batch_nondet from their input.
+# Hydro enforces at compile time:
 #
-# ─── GOAL COMPATIBILITY ──────────────────────────────────────────────────────
+#   • fold/reduce on NoOrder input MUST be commutative
+#     (ValidCommutativityFor<O> trait bound)
+#     → Prevents: ordering nondet into non-commutative fold via type weakening
 #
-#   Prefix:            requires TotalOrder at batch/scan/network boundaries
-#   MultisetInclusion: requires ExactlyOnce retry semantics
-#   SetInclusion:      always compatible
-#   Lattice:           requires Singleton or KeyedSingleton collection kind
+#   • fold/reduce on AtLeastOnce input MUST be idempotent
+#     (ValidIdempotenceFor<R> trait bound)
+#     → Prevents: multiplicity nondet into non-idempotent fold via type weakening
 #
-# ─── FINAL LABEL ─────────────────────────────────────────────────────────────
+#   • scan requires TotalOrder + ExactlyOnce input
+#     (O: IsOrdered, R: IsExactlyOnce bounds)
+#     → Prevents: ordering/multiplicity nondet reaching scan
 #
-#   if !proof_passed  → INCONSISTENT
-#   if batch_nondet   → LOCAL
-#   else              → min(max_level, goal_level(goal))
+#   • enumerate requires TotalOrder + ExactlyOnce input
+#     → Prevents: nondeterministic enumeration indices
 #
-#   goal_level: Prefix→SEQ_CONSISTENT, MultisetInclusion→CONVERGENT_MULTISET,
-#               SetInclusion→CONVERGENT_SET, Lattice→CONVERGENT_LATTICE
+#   • sort, difference neg, anti_join neg require Bounded input
+#     → Prevents: operating on incomplete data
+#
+# ─── WHAT HYDRO DOES NOT PREVENT (what we must check) ─────────────────────────
+#
+# ObserveNonDet with trusted=false can STRENGTHEN type annotations beyond what
+# the data actually guarantees. This creates a gap between the type and reality:
+#
+#   • NoOrder → TotalOrder (assume_ordering with nondet!())
+#     Sets: ordering_nondet
+#     Meaning: type says TotalOrder but actual order is nondeterministic
+#     Anomaly: non-commutative fold downstream sees TotalOrder type,
+#              doesn't require commutativity, produces divergent results
+#     Resolved by: commutative fold (c flag)
+#
+#   • AtLeastOnce → ExactlyOnce (assume_exactly_once with nondet!())
+#     Sets: retry_nondet
+#     Meaning: type says ExactlyOnce but duplicates may exist
+#     Anomaly: non-idempotent fold downstream sees ExactlyOnce type,
+#              doesn't require idempotency, produces divergent results
+#     Resolved by: idempotent fold (i flag)
+#
+#   • Unbounded → Bounded (batch with nondet!())
+#     Sets: batch_nondet
+#     Meaning: type says Bounded but batch contents differ across replicas
+#     Anomaly: any tick-local operator (fold, join, enumerate, sort) produces
+#              different results on different replicas
+#     Resolved by: scan (associative by definition)
+#     NOT resolved by: fold (tick-local, not associative across ticks)
+#
+# ─── NONDET FLAGS ─────────────────────────────────────────────────────────────
+#
+# Three flags tracked through the dataflow graph:
+#
+#   ordering_nondet:
+#     Set by:      ObserveNonDet (trusted=false) that strengthens NoOrder→TotalOrder
+#     Cleared by:  commutative fold/reduce (c flag)
+#     Failure:     non-commutative fold with ordering_nondet → INCONSISTENT
+#
+#   retry_nondet:
+#     Set by:      ObserveNonDet (trusted=false) that strengthens AtLeastOnce→ExactlyOnce
+#     Cleared by:  idempotent fold/reduce (i flag)
+#     Failure:     non-idempotent fold with retry_nondet → INCONSISTENT
+#
+#   batch_nondet:
+#     Set by:      ObserveNonDet (trusted=false) that strengthens Unbounded→Bounded
+#     Cleared by:  scan (the ONLY associative operator)
+#     Effect:      if unresolved at sink → LOCAL
+#
+# ─── LEVEL CAPS ───────────────────────────────────────────────────────────────
+#
+#   c+i fold:                      caps to CONVERGENT_LATTICE
+#   c-only fold (ExactlyOnce):     caps to CONVERGENT_MULTISET
+#   ObserveNonDet KeyedStream→Stream: caps to PER_KEY_SEQ_CONSISTENT
+#
+# ─── FINAL LABEL ──────────────────────────────────────────────────────────────
+#
+#   if ordering_nondet or retry_nondet unresolved at fold → INCONSISTENT
+#   if batch_nondet at sink                               → LOCAL
+#   else → min(max_level, sink_type_level)
+#
+#   sink_type_level (from output type):
+#     TotalOrder + ExactlyOnce     → SEQ_CONSISTENT
+#     TotalOrder + AtLeastOnce     → CONVERGENT_SET
+#     NoOrder + ExactlyOnce        → CONVERGENT_MULTISET
+#     NoOrder + AtLeastOnce        → CONVERGENT_SET
+#     Singleton/KeyedSingleton     → CONVERGENT_LATTICE
 #
 # ═══════════════════════════════════════════════════════════════════════════════
 #
-# RULE FORMAT:
+# OPERATOR RULES
 #
-#   phase1:
-#     action: discharge | preserve | fail
-#     goals: all | [list of goals preserved]  (for preserve)
-#     goals_if_total_order_input: [extra goals when input is TotalOrder]
-#     condition: bounded_input | right_bounded | neg_bounded  (must be true)
-#     inputs: single | both | left_only | pos_only | custom_cross_singleton
-#     follow: shared  (for tee/partition — follow shared subtree)
+# Most operators simply propagate all three nondet flags unchanged.
+# Only the following have special behavior:
 #
-#   phase2:
-#     batch_nondet: clear | set | propagate  (default: none)
-#     cap_level: level name  (caps max_level)
-#     custom: nondet  (for ObserveNonDet special logic)
-#
-#   For fold/reduce, algebraic properties determine behavior:
-#     algebraic:
-#       bounded: discharge (any goal)
-#       unbounded_ci: discharge, cap CONVERGENT_LATTICE, propagate batch_nondet
-#       unbounded_c_exactlyonce: discharge, cap CONVERGENT_MULTISET, propagate batch_nondet
-#       unbounded_fail: fail with missing properties message
+#   ObserveNonDet: SETS flags based on type strengthening
+#   scan:          CLEARS batch_nondet (associative)
+#   fold/reduce:   CLEARS ordering_nondet if commutative
+#                  CLEARS retry_nondet if idempotent
+#                  PROPAGATES batch_nondet (tick-local, not associative)
+#                  FAILS if ordering_nondet and not commutative
+#                  FAILS if retry_nondet and not idempotent
 #
 # ═══════════════════════════════════════════════════════════════════════════════
 
-# ─── Sources (always discharge) ──────────────────────────────────────────────
+# ─── Sources ─────────────────────────────────────────────────────────────────
 
-source:
-  phase1: { action: discharge }
-  phase2: {}
+source:              { action: discharge }
+singleton_source:    { action: discharge }
+external_input:      { action: discharge }
+counter:             { action: discharge }
 
-singleton_source:
-  phase1: { action: discharge }
-  phase2: {}
+# ─── Passthrough (propagate all flags) ───────────────────────────────────────
 
-external_input:
-  phase1: { action: discharge }
-  phase2: {}
+cast:                { action: recurse }
+begin_atomic:        { action: recurse }
+end_atomic:          { action: recurse }
+yield_concat:        { action: recurse }
+batch:               { action: recurse }
+map:                 { action: recurse }
+flat_map:            { action: recurse }
+flat_map_stream_blocking: { action: recurse }
+filter:              { action: recurse }
+filter_map:          { action: recurse }
+inspect:             { action: recurse }
+enumerate:           { action: recurse }
+unique:              { action: recurse }
+defer_tick:          { action: recurse }
+resolve_futures:     { action: recurse }
+resolve_futures_blocking: { action: recurse }
+resolve_futures_ordered:  { action: recurse }
+network:             { action: recurse }
 
-counter:
-  phase1: { action: discharge }
-  phase2: {}
+# ─── Shared nodes ────────────────────────────────────────────────────────────
 
-# ─── Passthrough (preserve all goals, no phase2 effect) ──────────────────────
+tee:                 { action: follow_shared }
+partition:           { action: follow_shared }
 
-cast:
-  phase1: { action: preserve, goals: all }
-  phase2: {}
+# ─── Sort (bounded input enforced by type system) ────────────────────────────
 
-begin_atomic:
-  phase1: { action: preserve, goals: all }
-  phase2: {}
+sort:                { action: discharge, condition: bounded_input }
 
-end_atomic:
-  phase1: { action: preserve, goals: all }
-  phase2: {}
+# ─── Scan (clears batch_nondet — associative by definition) ──────────────────
 
-yield_concat:
-  phase1: { action: preserve, goals: all }
-  phase2: {}
+scan:                { action: recurse, phase2: { batch_nondet: clear } }
+scan_async_blocking: { action: recurse, phase2: { batch_nondet: clear } }
 
-# ─── Shared nodes (follow shared subtree) ────────────────────────────────────
+# ─── ObserveNonDet (sets flags based on type strengthening) ──────────────────
 
-tee:
-  phase1: { action: preserve, goals: all, follow: shared }
-  phase2: {}
+observe_nondet:      { action: recurse, phase2: { custom: nondet } }
 
-partition:
-  phase1: { action: preserve, goals: all, follow: shared }
-  phase2: {}
+# ─── Fold/Reduce (algebraic — clears/fails based on c/i flags) ───────────────
 
-# ─── Element-wise (preserve all goals — monotone under any partial order) ────
+fold:                { action: algebraic }
+fold_keyed:          { action: algebraic }
+reduce:              { action: algebraic }
+reduce_keyed:        { action: algebraic }
+reduce_keyed_watermark: { action: algebraic }
 
-map:
-  phase1: { action: preserve, goals: all }
-  phase2: {}
+# ─── Two-input (merge flags from both sides) ─────────────────────────────────
 
-flat_map:
-  phase1: { action: preserve, goals: all }
-  phase2: {}
+join:                { action: recurse_both }
+cross_product:       { action: recurse_both }
 
-flat_map_stream_blocking:
-  phase1: { action: preserve, goals: all }
-  phase2: {}
+# ─── Asymmetric (recurse left only; right is bounded) ────────────────────────
 
-filter:
-  phase1: { action: preserve, goals: all }
-  phase2: {}
-
-filter_map:
-  phase1: { action: preserve, goals: all }
-  phase2: {}
-
-inspect:
-  phase1: { action: preserve, goals: all }
-  phase2: {}
-
-# ─── Order-sensitive (may reorder — only set/multiset goals) ─────────────────
-
-enumerate:
-  phase1: { action: preserve, goals: [SetInclusion, MultisetInclusion] }
-  phase2: {}
-
-unique:
-  phase1: { action: preserve, goals: [SetInclusion, MultisetInclusion] }
-  phase2: {}
-
-resolve_futures:
-  phase1: { action: preserve, goals: [SetInclusion, MultisetInclusion] }
-  phase2: {}
-
-resolve_futures_blocking:
-  phase1: { action: preserve, goals: [SetInclusion, MultisetInclusion] }
-  phase2: {}
-
-resolve_futures_ordered:
-  phase1: { action: preserve, goals: [SetInclusion, MultisetInclusion] }
-  phase2: {}
-
-# ─── Tick boundary (not prefix-safe — elements may be delayed) ───────────────
-
-defer_tick:
-  phase1: { action: preserve, goals: [SetInclusion, MultisetInclusion, Lattice] }
-  phase2: {}
-
-# ─── Sort (only meaningful on bounded input) ─────────────────────────────────
-
-sort:
-  phase1: { action: discharge, condition: bounded_input }
-  phase2: {}
-
-# ─── Scan (associative by definition — the ONLY operator that clears batch_nondet)
-
-scan:
-  phase1: { action: preserve, goals: [SetInclusion, MultisetInclusion], goals_if_total_order_input: [Prefix] }
-  phase2: { batch_nondet: clear }
-
-scan_async_blocking:
-  phase1: { action: preserve, goals: [SetInclusion, MultisetInclusion], goals_if_total_order_input: [Prefix] }
-  phase2: { batch_nondet: clear }
-
-# ─── Fold/Reduce (algebraic properties determine behavior) ───────────────────
-#
-# Bounded input: discharges (tick-local, complete data).
-# Unbounded + commutative + idempotent: lattice convergence.
-#   The c+i fold produces a value that grows under lattice order.
-#   Caps to CONVERGENT_LATTICE. Propagates batch_nondet (fold is NOT associative).
-# Unbounded + commutative only + ExactlyOnce: multiset convergence.
-#   Caps to CONVERGENT_MULTISET. Propagates batch_nondet.
-# Otherwise: fails (needs algebraic proofs).
-
-fold:
-  phase1: { action: algebraic }
-  phase2: {}
-  algebraic:
-    bounded: { action: discharge }
-    unbounded_ci: { action: discharge, cap_level: ConvergentLattice, batch_nondet: propagate }
-    unbounded_c_exactlyonce: { action: discharge, cap_level: ConvergentMultiset, batch_nondet: propagate }
-    unbounded_fail: { action: fail, reason: "unbounded fold missing proof" }
-
-fold_keyed:
-  phase1: { action: algebraic }
-  phase2: {}
-  algebraic:
-    bounded: { action: discharge }
-    unbounded_ci: { action: discharge, cap_level: ConvergentLattice, batch_nondet: propagate }
-    unbounded_c_exactlyonce: { action: discharge, cap_level: ConvergentMultiset, batch_nondet: propagate }
-    unbounded_fail: { action: fail, reason: "unbounded fold missing proof" }
-
-reduce:
-  phase1: { action: algebraic }
-  phase2: {}
-  algebraic:
-    bounded: { action: discharge }
-    unbounded_ci: { action: discharge, cap_level: ConvergentLattice, batch_nondet: propagate }
-    unbounded_c_exactlyonce: { action: discharge, cap_level: ConvergentMultiset, batch_nondet: propagate }
-    unbounded_fail: { action: fail, reason: "unbounded fold missing proof" }
-
-reduce_keyed:
-  phase1: { action: algebraic }
-  phase2: {}
-  algebraic:
-    bounded: { action: discharge }
-    unbounded_ci: { action: discharge, cap_level: ConvergentLattice, batch_nondet: propagate }
-    unbounded_c_exactlyonce: { action: discharge, cap_level: ConvergentMultiset, batch_nondet: propagate }
-    unbounded_fail: { action: fail, reason: "unbounded fold missing proof" }
-
-reduce_keyed_watermark:
-  phase1: { action: algebraic }
-  phase2: {}
-  algebraic:
-    bounded: { action: discharge }
-    unbounded_ci: { action: discharge, cap_level: ConvergentLattice, batch_nondet: propagate }
-    unbounded_c_exactlyonce: { action: discharge, cap_level: ConvergentMultiset, batch_nondet: propagate }
-    unbounded_fail: { action: fail, reason: "unbounded fold missing proof" }
-
-# ─── Batch (tick boundary — preserves if input ordering allows) ──────────────
-
-batch:
-  phase1: { action: preserve, goals: [SetInclusion, MultisetInclusion], goals_if_total_order_input: [Prefix] }
-  phase2: {}
-
-# ─── ObserveNonDet (the ONLY source of nondeterminism) ───────────────────────
-#
-# trusted=true: no effect (user assertion, not real nondet)
-# KeyedStream→Stream: caps to PER_KEY_SEQ (key interleaving)
-# Unbounded→Bounded: sets batch_nondet (batch boundaries differ across replicas)
-# Otherwise (ordering assertion, e.g. assume_ordering): no effect
-
-observe_nondet:
-  phase1: { action: preserve, goals: all }
-  phase2: { custom: nondet }
-
-# ─── Network ─────────────────────────────────────────────────────────────────
-# Cross-location to cluster + non-set goal: discharge (cluster members independent)
-# Otherwise: preserve if output ordering allows the goal
-
-network:
-  phase1: { action: custom_network }
-  phase2: {}
-
-# ─── Chain/ChainFirst ─────────────────────────────────────────────────────────
-# Bounded first: both branches preserve any goal
-# Unbounded first: only SetInclusion/MultisetInclusion (can't guarantee ordering)
-
-chain:
-  phase1: { action: custom_chain }
-  phase2: {}
-
-chain_first:
-  phase1: { action: custom_chain }
-  phase2: {}
-
-# ─── Join/CrossProduct (symmetric — both inputs must prove goal) ──────────────
-
-join:
-  phase1: { action: preserve, goals: [SetInclusion, MultisetInclusion], inputs: both }
-  phase2: {}
-
-cross_product:
-  phase1: { action: preserve, goals: [SetInclusion, MultisetInclusion], inputs: both }
-  phase2: {}
-
-# ─── JoinHalf/JoinBounded (asymmetric — right bounded, left preserves) ───────
-
-join_half:
-  phase1: { action: preserve, goals: all, condition: right_bounded, inputs: left_only }
-  phase2: {}
-
-join_bounded:
-  phase1: { action: preserve, goals: all, condition: right_bounded, inputs: left_only }
-  phase2: {}
+join_half:           { action: recurse_left, condition: right_bounded }
+join_bounded:        { action: recurse_left, condition: right_bounded }
 
 # ─── CrossSingleton ──────────────────────────────────────────────────────────
 
-cross_singleton:
-  phase1: { action: preserve, goals: [Prefix, SetInclusion, MultisetInclusion], inputs: custom_cross_singleton }
-  phase2: {}
+cross_singleton:     { action: cross_singleton }
 
-# ─── Difference/AntiJoin (neg must be bounded for monotonicity) ──────────────
+# ─── Chain (merge flags from both branches) ──────────────────────────────────
 
-difference:
-  phase1: { action: preserve, goals: [SetInclusion, MultisetInclusion], condition: neg_bounded, inputs: pos_only }
-  phase2: {}
+chain:               { action: chain }
+chain_first:         { action: chain }
 
-anti_join:
-  phase1: { action: preserve, goals: [SetInclusion, MultisetInclusion], condition: neg_bounded, inputs: pos_only }
-  phase2: {}
+# ─── Difference/AntiJoin (neg bounded by type system; recurse pos) ───────────
+
+difference:          { action: recurse_pos, condition: neg_bounded }
+anti_join:           { action: recurse_pos, condition: neg_bounded }

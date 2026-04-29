@@ -19,7 +19,7 @@ pub struct SinkResult {
     pub failed_goals: Vec<FailedGoal>,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, Debug)]
 pub struct FailedGoal {
     pub goal: String,
     pub would_achieve: String,
@@ -28,7 +28,7 @@ pub struct FailedGoal {
     pub span: Option<String>,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, Debug)]
 pub struct ProofStep {
     pub operator: String,
     pub action: String,

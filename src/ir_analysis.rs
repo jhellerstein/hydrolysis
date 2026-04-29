@@ -1,13 +1,13 @@
-//! Table-driven coordination analysis on serialized Hydro IR.
-//! Rules are defined in rules.yaml and loaded at compile time.
+//! Three-flag coordination analysis.
+//! Flags: ordering_nondet, retry_nondet, batch_nondet.
+//! See rules.yaml for the full anomaly model.
 
 use std::collections::HashMap;
-
-use crate::ir::{HydroIr, HydroNode, HydroRoot, CollectionKind, StreamOrder};
+use crate::ir::{HydroIr, HydroNode, HydroRoot, CollectionKind, StreamOrder, StreamRetry};
 use crate::report::{CoordinationReport, SinkResult, ProofStep, FailedGoal};
-use crate::rules::{self, RuleTable, GoalSpec};
+use crate::rules::{self, RuleTable};
 
-// ─── Shared node index ───────────────────────────────────────────────────────
+// ─── Shared index ────────────────────────────────────────────────────────────
 
 type SharedIndex<'a> = HashMap<u64, &'a HydroNode>;
 
@@ -59,34 +59,11 @@ fn children(node: &HydroNode) -> Vec<&HydroNode> {
     }
 }
 
-fn first_input(node: &HydroNode) -> Option<&HydroNode> {
-    children(node).into_iter().next()
-}
+fn first_input(node: &HydroNode) -> Option<&HydroNode> { children(node).into_iter().next() }
 
-// ─── Types ───────────────────────────────────────────────────────────────────
+// ─── Levels ──────────────────────────────────────────────────────────────────
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum Goal { Prefix, MultisetInclusion, SetInclusion, Lattice }
-
-impl Goal {
-    pub fn label(&self) -> &'static str {
-        match self {
-            Goal::Prefix => "Prefix",
-            Goal::MultisetInclusion => "MultisetInclusion",
-            Goal::SetInclusion => "SetInclusion",
-            Goal::Lattice => "Lattice",
-        }
-    }
-    fn compatible_with(&self, ck: &CollectionKind) -> bool {
-        match self {
-            Goal::MultisetInclusion => ck.is_exactly_once(),
-            Goal::Lattice => matches!(ck, CollectionKind::Singleton { .. } | CollectionKind::KeyedSingleton { .. }),
-            _ => true,
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Level { Inconsistent, Local, ConvergentLattice, ConvergentSet, ConvergentMultiset, PerKeySeq, SeqConsistent }
 
 impl Level {
@@ -104,16 +81,32 @@ impl Level {
     fn min(self, other: Self) -> Self { if self <= other { self } else { other } }
 }
 
-fn goal_level(goal: &Goal) -> Level {
-    match goal {
-        Goal::Prefix => Level::SeqConsistent,
-        Goal::MultisetInclusion => Level::ConvergentMultiset,
-        Goal::SetInclusion => Level::ConvergentSet,
-        Goal::Lattice => Level::ConvergentLattice,
+fn parse_level(s: &str) -> Level {
+    match s {
+        "ConvergentLattice" => Level::ConvergentLattice,
+        "ConvergentMultiset" => Level::ConvergentMultiset,
+        "ConvergentSet" => Level::ConvergentSet,
+        "PerKeySeq" => Level::PerKeySeq,
+        _ => Level::SeqConsistent,
     }
 }
 
-pub fn level_goal(level: Level) -> &'static str {
+fn sink_type_level(ck: &CollectionKind) -> Level {
+    match ck {
+        CollectionKind::Stream { order: StreamOrder::TotalOrder, retry: StreamRetry::ExactlyOnce, .. } => Level::SeqConsistent,
+        CollectionKind::Stream { order: StreamOrder::TotalOrder, retry: StreamRetry::AtLeastOnce, .. } => Level::ConvergentSet,
+        CollectionKind::Stream { order: StreamOrder::NoOrder, retry: StreamRetry::ExactlyOnce, .. } => Level::ConvergentMultiset,
+        CollectionKind::Stream { order: StreamOrder::NoOrder, retry: StreamRetry::AtLeastOnce, .. } => Level::ConvergentSet,
+        CollectionKind::KeyedStream { value_order: StreamOrder::TotalOrder, value_retry: StreamRetry::ExactlyOnce, .. } => Level::SeqConsistent,
+        CollectionKind::KeyedStream { value_order: StreamOrder::TotalOrder, value_retry: StreamRetry::AtLeastOnce, .. } => Level::ConvergentSet,
+        CollectionKind::KeyedStream { value_order: StreamOrder::NoOrder, value_retry: StreamRetry::ExactlyOnce, .. } => Level::ConvergentMultiset,
+        CollectionKind::KeyedStream { value_order: StreamOrder::NoOrder, value_retry: StreamRetry::AtLeastOnce, .. } => Level::ConvergentSet,
+        CollectionKind::Singleton { .. } | CollectionKind::KeyedSingleton { .. } => Level::ConvergentLattice,
+        CollectionKind::Optional { .. } => Level::ConvergentSet,
+    }
+}
+
+pub fn level_label(level: Level) -> &'static str {
     match level {
         Level::SeqConsistent => "Prefix",
         Level::PerKeySeq => "Prefix (per-key)",
@@ -125,313 +118,224 @@ pub fn level_goal(level: Level) -> &'static str {
     }
 }
 
-// ─── Proof result ────────────────────────────────────────────────────────────
+// ─── Three-flag proof state ──────────────────────────────────────────────────
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Proof {
-    success: bool,
     trace: Vec<ProofStep>,
     max_level: Level,
+    ordering_nondet: bool,
+    retry_nondet: bool,
     batch_nondet: bool,
+    inconsistent: bool,       // fold failed due to unresolved ordering/retry nondet
+    inconsistent_reason: Option<String>,
 }
 
 impl Proof {
-    fn ok_at(node: &HydroNode, reason: &str) -> Self {
-        Self { success: true, trace: vec![pstep(node, "discharged", reason)], max_level: Level::SeqConsistent, batch_nondet: false }
+    fn new() -> Self {
+        Self { trace: vec![], max_level: Level::SeqConsistent,
+            ordering_nondet: false, retry_nondet: false, batch_nondet: false,
+            inconsistent: false, inconsistent_reason: None }
     }
-    fn fail_at(node: &HydroNode, reason: &str) -> Self {
-        Self { success: false, trace: vec![pstep(node, "failed", reason)], max_level: Level::Inconsistent, batch_nondet: false }
+    fn at(node: &HydroNode, action: &str, reason: &str) -> Self {
+        Self { trace: vec![pstep(node, action, reason)], max_level: Level::SeqConsistent,
+            ordering_nondet: false, retry_nondet: false, batch_nondet: false,
+            inconsistent: false, inconsistent_reason: None }
     }
-    fn preserved_at(mut self, node: &HydroNode) -> Self {
+    fn fail(node: &HydroNode, reason: &str) -> Self {
+        Self { trace: vec![pstep(node, "failed", reason)], max_level: Level::SeqConsistent,
+            ordering_nondet: false, retry_nondet: false, batch_nondet: false,
+            inconsistent: true, inconsistent_reason: Some(reason.to_string()) }
+    }
+    fn step(mut self, node: &HydroNode) -> Self {
         self.trace.push(pstep(node, "preserved", ""));
-        self
-    }
-    fn preserved(mut self, op: &str) -> Self {
-        self.trace.push(ProofStep { operator: op.into(), action: "preserved".into(), reason: String::new(), span: None });
         self
     }
     fn cap(mut self, l: Level) -> Self { self.max_level = self.max_level.min(l); self }
     fn merge(mut self, o: &Self) -> Self {
         self.max_level = self.max_level.min(o.max_level);
+        self.ordering_nondet |= o.ordering_nondet;
+        self.retry_nondet |= o.retry_nondet;
         self.batch_nondet |= o.batch_nondet;
+        if o.inconsistent { self.inconsistent = true; self.inconsistent_reason = o.inconsistent_reason.clone(); }
         self
     }
-    fn level(&self, goal: &Goal) -> Level {
-        if !self.success { return Level::Inconsistent; }
+    fn level(&self, sink_level: Level) -> Level {
+        if self.inconsistent { return Level::Inconsistent; }
         if self.batch_nondet { return Level::Local; }
-        self.max_level.min(goal_level(goal))
+        self.max_level.min(sink_level)
     }
 }
 
 fn pstep(node: &HydroNode, action: &str, reason: &str) -> ProofStep {
-    ProofStep {
-        operator: node.operator_name().into(),
-        action: action.into(),
-        reason: reason.into(),
-        span: node.metadata().op.span.clone(),
-    }
+    ProofStep { operator: node.operator_name().into(), action: action.into(),
+        reason: reason.into(), span: node.metadata().op.span.clone() }
 }
 
-// ─── Table-driven proof ──────────────────────────────────────────────────────
+// ─── Analysis ────────────────────────────────────────────────────────────────
 
 type Cycles = HashMap<usize, Proof>;
 
-fn prove<'a>(node: &'a HydroNode, goal: &Goal, cy: &Cycles, sh: &SharedIndex<'a>, rules: &RuleTable) -> Proof {
-    // Handle cycle_source specially (not in table — needs cycle lookup)
+fn analyze_node<'a>(node: &'a HydroNode, cy: &Cycles, sh: &SharedIndex<'a>, rules: &RuleTable) -> Proof {
     if let HydroNode::CycleSource { cycle_id, .. } = node {
-        return cy.get(cycle_id).cloned()
-            .unwrap_or_else(|| Proof::fail_at(node, "no cycle_sink"))
-            .preserved_at(node);
+        return cy.get(cycle_id).cloned().unwrap_or_else(Proof::new).step(node);
     }
-    if let HydroNode::Placeholder = node {
-        return Proof::fail_at(node, "placeholder");
-    }
+    if let HydroNode::Placeholder = node { return Proof::new(); }
 
     let op = node.operator_name();
     let rule = match rules.get(op) {
         Some(r) => r,
-        None => return Proof::fail_at(node, "unknown operator"),
+        None => return Proof::at(node, "unknown", op),
     };
 
-    // Phase 1: determine if proof passes
-    let mut proof = match rule.phase1.action.as_str() {
-        "discharge" => {
-            // Check condition
-            if let Some(cond) = &rule.phase1.condition {
-                if !check_condition(cond, node) {
-                    return Proof::fail_at(node, &format!("condition not met: {cond}"));
-                }
-            }
-            Proof::ok_at(node, op)
+    if let Some(cond) = &rule.condition {
+        if !check_condition(cond, node) {
+            return Proof::fail(node, &format!("condition not met: {cond}"));
         }
-        "preserve" => {
-            // Check goal is allowed
-            let goal_str = goal.label();
-            let allowed = rule.phase1.goals.allows(goal_str)
-                || rule.phase1.goals_if_total_order_input.contains(&goal_str.to_string())
-                    && first_input(node).map_or(false, |i| i.metadata().collection_kind.is_total_order());
+    }
 
-            if !allowed {
-                return Proof::fail_at(node, &format!("{op}: goal {goal_str} not preserved"));
-            }
-
-            // Check condition
-            if let Some(cond) = &rule.phase1.condition {
-                if !check_condition(cond, node) {
-                    return Proof::fail_at(node, &format!("{op}: condition not met: {cond}"));
-                }
-            }
-
-            // Recurse into inputs based on rule
-            prove_inputs(node, goal, cy, sh, rules, &rule.phase1)
+    let mut proof = match rule.action.as_str() {
+        "discharge" => Proof::at(node, "discharged", op),
+        "recurse" => analyze_node(first_input(node).unwrap(), cy, sh, rules).step(node),
+        "recurse_both" => {
+            let kids = children(node);
+            let a = analyze_node(kids[0], cy, sh, rules);
+            let b = analyze_node(kids[1], cy, sh, rules);
+            b.merge(&a).step(node)
         }
-        "algebraic" => prove_algebraic(node, goal, cy, sh, rules),
-        "custom_network" => prove_network(node, goal, cy, sh, rules),
-        "custom_chain" => prove_chain(node, goal, cy, sh, rules),
-        _ => Proof::fail_at(node, &format!("unknown action: {}", rule.phase1.action)),
+        "recurse_left" => {
+            let kids = children(node);
+            analyze_node(kids[0], cy, sh, rules).step(node)
+        }
+        "recurse_pos" => {
+            if let HydroNode::Difference { pos, .. } | HydroNode::AntiJoin { pos, .. } = node {
+                analyze_node(pos, cy, sh, rules).step(node)
+            } else { Proof::new() }
+        }
+        "follow_shared" => {
+            if let HydroNode::Tee { inner, .. } | HydroNode::Partition { inner, .. } = node {
+                match inner.node.as_deref().or_else(|| sh.get(&inner.id).copied()) {
+                    Some(n) => analyze_node(n, cy, sh, rules).step(node),
+                    None => Proof::fail(node, "shared node not found"),
+                }
+            } else { Proof::new() }
+        }
+        "algebraic" => analyze_fold(node, cy, sh, rules),
+        "cross_singleton" => {
+            if let HydroNode::CrossSingleton { left, right, .. } = node {
+                let a = analyze_node(left, cy, sh, rules);
+                if right.metadata().collection_kind.is_bounded() {
+                    a.step(node)
+                } else {
+                    let b = analyze_node(right, cy, sh, rules);
+                    b.merge(&a).step(node)
+                }
+            } else { Proof::new() }
+        }
+        "chain" => {
+            let kids = children(node);
+            let a = analyze_node(kids[0], cy, sh, rules);
+            let b = analyze_node(kids[1], cy, sh, rules);
+            b.merge(&a).step(node)
+        }
+        _ => Proof::at(node, "unknown_action", &rule.action),
     };
 
-    // Phase 2: apply effects
-    apply_phase2(&mut proof, node, &rule.phase2);
+    // Phase 2 effects
+    if let Some(p2) = &rule.phase2 {
+        match p2.batch_nondet.as_deref() {
+            Some("clear") => { proof.batch_nondet = false; }
+            _ => {}
+        }
+        if p2.custom.as_deref() == Some("nondet") {
+            apply_observe_nondet(&mut proof, node);
+        }
+        if let Some(cap) = &p2.cap_level {
+            proof = proof.cap(parse_level(cap));
+        }
+    }
 
     proof
 }
 
-fn prove_inputs<'a>(node: &'a HydroNode, goal: &Goal, cy: &Cycles, sh: &SharedIndex<'a>, rules: &RuleTable, phase1: &rules::Phase1Rule) -> Proof {
-    // Handle shared node follow
-    if phase1.follow.as_deref() == Some("shared") {
-        if let HydroNode::Tee { inner, .. } | HydroNode::Partition { inner, .. } = node {
-            return match inner.node.as_deref().or_else(|| sh.get(&inner.id).copied()) {
-                Some(n) => prove(n, goal, cy, sh, rules).preserved_at(node),
-                None => Proof::fail_at(node, "shared node not found"),
-            };
+fn apply_observe_nondet(proof: &mut Proof, node: &HydroNode) {
+    if let HydroNode::ObserveNonDet { inner, trusted, .. } = node {
+        if *trusted { return; }
+
+        let inner_ck = &inner.metadata().collection_kind;
+        let outer_ck = &node.metadata().collection_kind;
+
+        // KeyedStream→Stream: key interleaving (structural cap, not nondet)
+        if matches!(inner_ck, CollectionKind::KeyedStream { .. })
+            && matches!(outer_ck, CollectionKind::Stream { .. }) {
+            proof.max_level = proof.max_level.min(Level::PerKeySeq);
+            return;
         }
+
+        // Detect type strengthening (the gap between reality and claimed type)
+        let inner_order = inner_ck.order();
+        let outer_order = outer_ck.order();
+        let inner_retry = inner_ck.retry();
+        let outer_retry = outer_ck.retry();
+        let inner_bounded = inner_ck.is_bounded();
+        let outer_bounded = outer_ck.is_bounded();
+
+        // NoOrder → TotalOrder: ordering strengthened
+        if inner_order == Some(&StreamOrder::NoOrder) && outer_order == Some(&StreamOrder::TotalOrder) {
+            proof.ordering_nondet = true;
+        }
+
+        // AtLeastOnce → ExactlyOnce: retry strengthened
+        if inner_retry == Some(&StreamRetry::AtLeastOnce) && outer_retry == Some(&StreamRetry::ExactlyOnce) {
+            proof.retry_nondet = true;
+        }
+
+        // Unbounded → Bounded: batch boundary nondeterminism
+        if !inner_bounded && outer_bounded {
+            proof.batch_nondet = true;
+        }
+    }
+}
+
+fn analyze_fold<'a>(node: &'a HydroNode, cy: &Cycles, sh: &SharedIndex<'a>, rules: &RuleTable) -> Proof {
+    let input = first_input(node).unwrap();
+    let (c, i, _) = node.algebraic_properties();
+    let mut input_proof = analyze_node(input, cy, sh, rules);
+
+    // Check for unresolved nondet that this fold can't handle
+    if input_proof.ordering_nondet && !c {
+        return Proof::fail(node, "non-commutative fold with ordering nondeterminism upstream");
+    }
+    if input_proof.retry_nondet && !i {
+        return Proof::fail(node, "non-idempotent fold with retry nondeterminism upstream");
     }
 
-    let inputs_mode = phase1.inputs.as_deref().unwrap_or("single");
-    match inputs_mode {
-        "both" => {
-            // Both inputs must prove the goal (join, cross_product)
-            let kids = children(node);
-            let a = prove(kids[0], goal, cy, sh, rules);
-            if !a.success { return a.preserved(node.operator_name()); }
-            prove(kids[1], goal, cy, sh, rules).merge(&a).preserved_at(node)
-        }
-        "left_only" => {
-            let kids = children(node);
-            prove(kids[0], goal, cy, sh, rules).preserved_at(node)
-        }
-        "pos_only" => {
-            if let HydroNode::Difference { pos, .. } | HydroNode::AntiJoin { pos, .. } = node {
-                prove(pos, goal, cy, sh, rules).preserved_at(node)
-            } else { Proof::fail_at(node, "expected pos input") }
-        }
-        "custom_cross_singleton" => {
-            if let HydroNode::CrossSingleton { left, right, .. } = node {
-                let a = prove(left, goal, cy, sh, rules);
-                if !a.success { return a.preserved(node.operator_name()); }
-                if right.metadata().collection_kind.is_bounded() {
-                    a.preserved(node.operator_name())
-                } else {
-                    prove(right, &Goal::Lattice, cy, sh, rules).merge(&a).preserved_at(node)
-                }
-            } else { Proof::fail_at(node, "expected cross_singleton") }
-        }
-        _ => {
-            // Single input (default)
-            match first_input(node) {
-                Some(input) => prove(input, goal, cy, sh, rules).preserved_at(node),
-                None => Proof::ok_at(node, "no input"),
-            }
-        }
+    // Commutative fold clears ordering_nondet
+    if c { input_proof.ordering_nondet = false; }
+    // Idempotent fold clears retry_nondet
+    if i { input_proof.retry_nondet = false; }
+    // batch_nondet always propagates (fold is tick-local, not associative)
+
+    // Level cap based on algebraic properties
+    if c && i {
+        input_proof = input_proof.cap(Level::ConvergentLattice);
+    } else if c && input.metadata().collection_kind.is_exactly_once() {
+        input_proof = input_proof.cap(Level::ConvergentMultiset);
     }
+
+    input_proof.trace.push(pstep(node, "discharged", if c && i { "c+i fold" } else if c { "commutative fold" } else { "fold" }));
+    input_proof
 }
 
 fn check_condition(cond: &str, node: &HydroNode) -> bool {
     match cond {
         "bounded_input" => first_input(node).map_or(false, |i| i.metadata().collection_kind.is_bounded()),
-        "right_bounded" => {
-            let kids = children(node);
-            kids.get(1).map_or(false, |r| r.metadata().collection_kind.is_bounded())
-        }
-        "neg_bounded" => {
-            match node {
-                HydroNode::Difference { neg, .. } | HydroNode::AntiJoin { neg, .. } =>
-                    neg.metadata().collection_kind.is_bounded(),
-                _ => false,
-            }
-        }
+        "right_bounded" => children(node).get(1).map_or(false, |r| r.metadata().collection_kind.is_bounded()),
+        "neg_bounded" => match node {
+            HydroNode::Difference { neg, .. } | HydroNode::AntiJoin { neg, .. } => neg.metadata().collection_kind.is_bounded(),
+            _ => false,
+        },
         _ => true,
-    }
-}
-
-fn parse_level(s: &str) -> Level {
-    match s {
-        "SeqConsistent" => Level::SeqConsistent,
-        "PerKeySeq" => Level::PerKeySeq,
-        "ConvergentMultiset" => Level::ConvergentMultiset,
-        "ConvergentSet" => Level::ConvergentSet,
-        "ConvergentLattice" => Level::ConvergentLattice,
-        "Local" => Level::Local,
-        _ => Level::SeqConsistent,
-    }
-}
-
-fn apply_phase2(proof: &mut Proof, node: &HydroNode, phase2: &rules::Phase2Rule) {
-    // batch_nondet effects
-    match phase2.batch_nondet.as_deref() {
-        Some("clear") => { proof.batch_nondet = false; }
-        Some("set") => { proof.batch_nondet = true; }
-        _ => {}
-    }
-
-    // Custom nondet logic for ObserveNonDet
-    if phase2.custom.as_deref() == Some("nondet") {
-        if let HydroNode::ObserveNonDet { inner, trusted, .. } = node {
-            if !trusted {
-                let is_key_interleave =
-                    matches!(&inner.metadata().collection_kind, CollectionKind::KeyedStream { .. })
-                    && matches!(&node.metadata().collection_kind, CollectionKind::Stream { .. });
-                let is_batch_nondet =
-                    !inner.metadata().collection_kind.is_bounded()
-                    && node.metadata().collection_kind.is_bounded();
-                if is_key_interleave {
-                    proof.max_level = proof.max_level.min(Level::PerKeySeq);
-                } else if is_batch_nondet {
-                    proof.batch_nondet = true;
-                }
-            }
-        }
-    }
-
-    if let Some(cap) = &phase2.cap_level {
-        proof.max_level = proof.max_level.min(parse_level(cap));
-    }
-}
-
-// ─── Custom operator logic ───────────────────────────────────────────────────
-
-fn prove_algebraic<'a>(node: &'a HydroNode, goal: &Goal, cy: &Cycles, sh: &SharedIndex<'a>, rules: &RuleTable) -> Proof {
-    let input = first_input(node).unwrap();
-    let (c, i, _) = node.algebraic_properties();
-    let op = node.operator_name();
-    let alg = rules.get(op).and_then(|r| r.algebraic.as_ref())
-        .expect("algebraic rules missing for operator");
-
-    let case = if input.metadata().collection_kind.is_bounded() {
-        &alg.bounded
-    } else if c && i {
-        &alg.unbounded_ci
-    } else if c && input.metadata().collection_kind.is_exactly_once() {
-        &alg.unbounded_c_exactlyonce
-    } else {
-        &alg.unbounded_fail
-    };
-
-    match case.action.as_str() {
-        "discharge" => {
-            let mut p = Proof::ok_at(node, &format!("{op}: {}", case.reason.as_deref().unwrap_or("discharged")));
-            if let Some(cap) = &case.cap_level {
-                p = p.cap(parse_level(cap));
-            }
-            if case.batch_nondet.as_deref() == Some("propagate") {
-                let input_proof = prove(input, goal, cy, sh, rules);
-                p.batch_nondet = input_proof.batch_nondet;
-            }
-            p
-        }
-        "fail" => {
-            let mut missing = Vec::new();
-            if !c { missing.push("commutative"); }
-            if !i { missing.push("idempotent"); }
-            let reason = format!("{}: {}", case.reason.as_deref().unwrap_or("failed"), missing.join(", "));
-            Proof::fail_at(node, &reason)
-        }
-        _ => Proof::fail_at(node, "unknown algebraic action"),
-    }
-}
-
-fn prove_network<'a>(node: &'a HydroNode, goal: &Goal, cy: &Cycles, sh: &SharedIndex<'a>, rules: &RuleTable) -> Proof {
-    let input = first_input(node).unwrap();
-    let metadata = node.metadata();
-    let recv = &metadata.location_id;
-    let send = &input.metadata().location_id;
-    let cross = format!("{}", recv.root()) != format!("{}", send.root());
-    let to_cluster = recv.is_cluster();
-    let total = metadata.collection_kind.is_total_order();
-
-    if cross && to_cluster {
-        if matches!(goal, Goal::SetInclusion | Goal::MultisetInclusion) {
-            prove(input, goal, cy, sh, rules).preserved_at(node)
-        } else {
-            Proof::ok_at(node, "cross-location to cluster")
-        }
-    } else {
-        let allowed = matches!(goal, Goal::SetInclusion | Goal::MultisetInclusion)
-            || (*goal == Goal::Prefix && total);
-        if allowed {
-            prove(input, goal, cy, sh, rules).preserved_at(node)
-        } else {
-            Proof::fail_at(node, "network: goal not preserved")
-        }
-    }
-}
-
-fn prove_chain<'a>(node: &'a HydroNode, goal: &Goal, cy: &Cycles, sh: &SharedIndex<'a>, rules: &RuleTable) -> Proof {
-    let kids = children(node);
-    let (first, second) = (kids[0], kids[1]);
-
-    if first.metadata().collection_kind.is_bounded() {
-        let a = prove(first, goal, cy, sh, rules);
-        if !a.success { return a.preserved(node.operator_name()); }
-        prove(second, goal, cy, sh, rules).merge(&a).preserved_at(node)
-    } else {
-        if !matches!(goal, Goal::SetInclusion | Goal::MultisetInclusion) {
-            return Proof::fail_at(node, "chain: unbounded first needs SetInclusion");
-        }
-        let a = prove(first, goal, cy, sh, rules);
-        if !a.success { return a.preserved(node.operator_name()); }
-        prove(second, goal, cy, sh, rules).merge(&a).preserved_at(node)
     }
 }
 
@@ -465,15 +369,23 @@ fn find_cycle_id(node: &HydroNode) -> Option<usize> {
     }
 }
 
-// ─── Entry point ─────────────────────────────────────────────────────────────
+// ─── Helpers for CollectionKind ──────────────────────────────────────────────
 
-fn default_goal(node: &HydroNode) -> Goal {
-    match &node.metadata().collection_kind {
-        CollectionKind::Stream { order: StreamOrder::TotalOrder, .. }
-        | CollectionKind::KeyedStream { value_order: StreamOrder::TotalOrder, .. } => Goal::Prefix,
-        _ => Goal::SetInclusion,
+trait CollectionKindExt {
+    fn retry(&self) -> Option<&StreamRetry>;
+}
+
+impl CollectionKindExt for CollectionKind {
+    fn retry(&self) -> Option<&StreamRetry> {
+        match self {
+            CollectionKind::Stream { retry, .. } => Some(retry),
+            CollectionKind::KeyedStream { value_retry, .. } => Some(value_retry),
+            _ => None,
+        }
     }
 }
+
+// ─── Entry point ─────────────────────────────────────────────────────────────
 
 pub fn analyze(ir: &HydroIr) -> CoordinationReport {
     let sh = build_shared_index(ir);
@@ -483,66 +395,67 @@ pub fn analyze(ir: &HydroIr) -> CoordinationReport {
     let mut cy = Cycles::new();
     for root in ir {
         if let HydroRoot::CycleSink { cycle_id, .. } = root {
-            cy.insert(*cycle_id, Proof { success: true, trace: vec![], max_level: Level::SeqConsistent, batch_nondet: false });
+            cy.insert(*cycle_id, Proof::new());
         }
     }
     loop {
         let mut changed = false;
         for root in ir {
             if let HydroRoot::CycleSink { cycle_id, input, .. } = root {
-                let g = default_goal(input);
-                let p = prove(input, &g, &cy, &sh, &rules);
-                if cy.get(cycle_id).map(|x| x.success) != Some(p.success) { changed = true; }
+                let p = analyze_node(input, &cy, &sh, &rules);
+                let old = cy.get(cycle_id);
+                let state_changed = old.map_or(true, |o|
+                    o.batch_nondet != p.batch_nondet ||
+                    o.ordering_nondet != p.ordering_nondet ||
+                    o.retry_nondet != p.retry_nondet ||
+                    o.inconsistent != p.inconsistent);
+                if state_changed { changed = true; }
                 cy.insert(*cycle_id, p);
             }
         }
         if !changed { break; }
     }
 
-    // Observable sinks
+    // Sinks
     let mut sinks = Vec::new();
     for root in ir {
         if !root.is_observable() { continue; }
         let name = find_sink_name(root, ir, &sh).unwrap_or_else(|| root.kind().to_string());
-
-        let mut best: Option<(Goal, Proof, Level)> = None;
-        let mut failed_goals = Vec::new();
         let sink_ck = &root.input().metadata().collection_kind;
+        let sink_lvl = sink_type_level(sink_ck);
 
-        for goal in &[Goal::Prefix, Goal::Lattice, Goal::MultisetInclusion, Goal::SetInclusion] {
-            if !goal.compatible_with(sink_ck) { continue; }
-            let p = prove(root.input(), goal, &cy, &sh, &rules);
-            let l = p.level(goal);
-            if best.as_ref().is_none_or(|(_, _, bl)| l > *bl) {
-                best = Some((goal.clone(), p, l));
-            } else {
-                let (blocked_by, span) = if !p.success {
-                    let fail_step = p.trace.iter().find(|s| s.action == "failed");
-                    (
-                        fail_step.map(|s| format!("{}: {}", s.operator, s.reason)).unwrap_or_else(|| "unknown".into()),
-                        fail_step.and_then(|s| s.span.clone()),
-                    )
-                } else if p.batch_nondet {
-                    ("unresolved batch nondeterminism (nondet!())".into(), None)
-                } else {
-                    ("capped by fold".into(), None)
-                };
-                failed_goals.push(FailedGoal {
-                    goal: goal.label().to_string(),
-                    would_achieve: goal_level(goal).as_str().to_string(),
-                    blocked_by,
-                    span,
-                });
-            }
-        }
+        let proof = analyze_node(root.input(), &cy, &sh, &rules);
+        let level = proof.level(sink_lvl);
 
-        let (_goal, proof, level) = best.unwrap();
         let mut trace = proof.trace;
         trace.reverse();
 
+        let failed_goals = if level < sink_lvl {
+            let reason = if proof.inconsistent {
+                proof.inconsistent_reason.unwrap_or_else(|| "unknown".into())
+            } else if proof.batch_nondet {
+                "unresolved batch nondeterminism (nondet!() on batch)".into()
+            } else {
+                "capped by fold".into()
+            };
+            let span = trace.iter()
+                .find(|s| s.action == "failed" || s.operator == "observe_nondet")
+                .and_then(|s| s.span.clone());
+            vec![FailedGoal {
+                goal: level_label(sink_lvl).to_string(),
+                would_achieve: sink_lvl.as_str().to_string(),
+                blocked_by: reason,
+                span,
+            }]
+        } else { vec![] };
+
         sinks.push(SinkResult {
-            name, goal: level_goal(level).to_string(), proved: proof.success,
-            consistency: level.as_str().to_string(), trace, failed_goals,
+            name,
+            goal: level_label(level).to_string(),
+            proved: !proof.inconsistent,
+            consistency: level.as_str().to_string(),
+            trace,
+            failed_goals,
         });
     }
 
