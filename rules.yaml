@@ -58,8 +58,8 @@
 #              doesn't require idempotency, produces divergent results
 #     Resolved by: idempotent fold (i flag)
 #
-#   • Unbounded → Bounded (batch with nondet!())
-#     Sets: batch_nondet
+#   • Batch node with Unbounded input
+#     Sets: batch_nondet (batch boundaries differ across replicas)
 #     Meaning: type says Bounded but batch contents differ across replicas
 #     Anomaly: any tick-local operator (fold, join, enumerate, sort) produces
 #              different results on different replicas
@@ -81,7 +81,7 @@
 #     Failure:     non-idempotent fold with retry_nondet → INCONSISTENT
 #
 #   batch_nondet:
-#     Set by:      ObserveNonDet (trusted=false) that strengthens Unbounded→Bounded
+#     Set by:      Batch node with Unbounded input (batch boundaries are nondeterministic)
 #     Cleared by:  scan (the ONLY associative operator)
 #     Effect:      if unresolved at sink → LOCAL
 #
@@ -134,7 +134,7 @@ cast:                { action: recurse }
 begin_atomic:        { action: recurse }
 end_atomic:          { action: recurse }
 yield_concat:        { action: recurse }
-batch:               { action: recurse }
+batch:               { action: recurse, phase2: { custom: batch } }
 map:                 { action: recurse }
 flat_map:            { action: recurse }
 flat_map_stream_blocking: { action: recurse }

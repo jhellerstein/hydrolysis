@@ -274,6 +274,14 @@ fn analyze_node<'a>(node: &'a HydroNode, cy: &Cycles, sh: &SharedIndex<'a>, rule
         if p2.custom.as_deref() == Some("nondet") {
             apply_observe_nondet(&mut proof, node);
         }
+        if p2.custom.as_deref() == Some("batch") {
+            // Batch with Unbounded input: batch boundaries are nondeterministic
+            if let Some(inner) = first_input(node) {
+                if !inner.metadata().collection_kind.is_bounded() {
+                    proof.batch_nondet = true;
+                }
+            }
+        }
         // Level cap
         if let Some(cap) = &p2.cap_level {
             proof = proof.cap(parse_level(cap));
