@@ -54,6 +54,20 @@ Get a consistency label at compile time — no deployment needed.
 </div>
 
 <div class="slide">
+<h2>Our Approach: Three Layers of Defense</h2>
+<table>
+<tr><th>Layer</th><th>What it does</th><th>When</th></tr>
+<tr><td><strong>Hydro type system</strong></td><td>Prevents ordering/retry anomalies</td><td>Compile time</td></tr>
+<tr><td><strong>hydro-coord analysis</strong></td><td>Detects batch nondet, fake assertions</td><td>Post-compile (on IR)</td></tr>
+<tr><td><strong>Hydro simulator</strong></td><td>Confirms anomalies with counterexamples</td><td>Test time</td></tr>
+</table>
+<p style="margin-top:30px; font-size:1.15em;">
+<em>Question:</em> What analysis is required beyond Hydro&rsquo;s type system?</p>
+<p style="margin-top:10px;">The type system handles ordering and multiplicity.<br>
+This talk focuses on the <em>middle layer</em> &mdash; what it checks and why.</p>
+</div>
+
+<div class="slide">
 <h2>Consistency Labels</h2>
 <table>
 <tr><th>Label</th><th>Guarantee</th></tr>
@@ -243,18 +257,32 @@ $ hydro-coord -v app.json
 <li>No dependency on Hydro at analysis time — works on any IR JSON</li>
 <li>Integrates with CI: fail build if observable sinks are INCONSISTENT</li>
 </ul>
-</div>
 
 <div class="slide">
-<h2>Three Layers of Defense</h2>
-<table>
-<tr><th>Layer</th><th>What it does</th><th>When</th></tr>
-<tr><td><strong>Hydro type system</strong></td><td>Prevents ordering/retry anomalies</td><td>Compile time</td></tr>
-<tr><td><strong>hydro-coord analysis</strong></td><td>Detects batch nondet, fake assertions</td><td>Post-compile (on IR)</td></tr>
-<tr><td><strong>Hydro simulator</strong></td><td>Confirms anomalies with counterexamples</td><td>Test time</td></tr>
-</table>
-<p style="margin-top:30px; font-size:1.2em; text-align:center;">
-Types prevent. Analysis predicts. Simulation confirms.
+<h2>Analysis vs Simulation</h2>
+<div class="two-col">
+<div>
+<h3>Static Analysis (hydro-coord)</h3>
+<ul>
+<li>Runs on IR &mdash; no execution needed</li>
+<li>Covers all possible executions</li>
+<li>Produces a <em>label</em> (prediction)</li>
+<li>Conservative: may report LOCAL when SEQ is achievable</li>
+</ul>
+</div>
+<div>
+<h3>Simulation (Hydro sim)</h3>
+<ul>
+<li>Explores concrete executions</li>
+<li>Finds actual counterexamples</li>
+<li>Produces <em>evidence</em> (divergent runs)</li>
+<li>May miss anomalies (incomplete exploration)</li>
+</ul>
+</div>
+</div>
+<p style="margin-top:30px; text-align:center; font-size:1.15em;">
+Analysis predicts. Simulation confirms.<br>
+Together: high confidence without deployment.
 </p>
 </div>
 
@@ -265,10 +293,10 @@ Types prevent. Analysis predicts. Simulation confirms.
 <li>Three algebraic resolvers: commutativity, idempotency, associativity</li>
 <li>Hydro types handle ordering + multiplicity (compile-time)</li>
 <li>Our analysis handles batching + fake assertions (post-compile)</li>
+<li>Simulation confirms with concrete counterexamples (test-time)</li>
 <li>Result: per-sink consistency labels with actionable fix suggestions</li>
 </ul>
 </div>
-
 <div class="nav">← → to navigate</div>
 
 <script>
