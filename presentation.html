@@ -139,8 +139,8 @@ Get a consistency label at compile time — no deployment needed.
 <h2>Unresolved Flags → Labels</h2>
 <table>
 <tr><th>Situation</th><th>Result</th></tr>
-<tr><td><code>ordering_nondet</code> at non-commutative fold</td><td class="red">INCONSISTENT</td></tr>
-<tr><td><code>retry_nondet</code> at non-idempotent fold</td><td class="red">INCONSISTENT</td></tr>
+<tr><td><code>ordering_nondet</code> at non-commutative fold <span class="dim">(only via assume_ordering — type system prevents otherwise)</span></td><td class="red">INCONSISTENT</td></tr>
+<tr><td><code>retry_nondet</code> at non-idempotent fold <span class="dim">(only via assume_retries — type system prevents otherwise)</span></td><td class="red">INCONSISTENT</td></tr>
 <tr><td><code>batch_nondet</code> at sink (unresolved)</td><td style="color:#ffa726;">LOCAL</td></tr>
 <tr><td>No flags, c+i fold in path</td><td class="green">CONVERGENT_LATTICE</td></tr>
 <tr><td>No flags, c-only fold, ExactlyOnce</td><td class="green">CONVERGENT_MULTISET</td></tr>
