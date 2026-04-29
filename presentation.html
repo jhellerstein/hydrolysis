@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Automated Consistency Analysis for Hydro Programs</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #1a1a2e; color: #eee; }
+.slide { width: 100vw; height: 100vh; display: none; padding: 60px 80px; flex-direction: column; justify-content: center; }
+.slide.active { display: flex; }
+h1 { font-size: 2.8em; margin-bottom: 30px; color: #4fc3f7; }
+h2 { font-size: 2.2em; margin-bottom: 25px; color: #4fc3f7; }
+h3 { font-size: 1.4em; margin-bottom: 15px; color: #81d4fa; }
+p, li { font-size: 1.3em; line-height: 1.6; }
+ul { margin-left: 40px; margin-bottom: 15px; }
+li { margin-bottom: 8px; }
+table { border-collapse: collapse; margin: 20px 0; width: 100%; }
+th, td { border: 1px solid #444; padding: 12px 16px; text-align: left; font-size: 1.1em; }
+th { background: #16213e; color: #4fc3f7; }
+tr:nth-child(even) { background: #16213e; }
+code, pre { font-family: 'JetBrains Mono', 'Fira Code', monospace; background: #0f3460; padding: 2px 8px; border-radius: 4px; font-size: 0.95em; }
+pre { padding: 20px; margin: 15px 0; overflow-x: auto; white-space: pre; display: block; }
+.highlight { color: #ffd54f; font-weight: bold; }
+.red { color: #ef5350; }
+.green { color: #66bb6a; }
+.dim { color: #888; font-size: 0.9em; }
+.two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 40px; }
+.center { text-align: center; }
+.nav { position: fixed; bottom: 20px; right: 30px; font-size: 0.9em; color: #666; }
+em { color: #ffd54f; font-style: normal; }
+</style>
+</head>
+<body>
+
+<div class="slide active">
+<h1>Automated Consistency Analysis<br>for Hydro Programs</h1>
+<p class="dim" style="margin-top:40px; font-size:1.1em;">
+Joe Hellerstein • 2026<br><br>
+Does my distributed program produce consistent results across replicas?<br>
+Get a consistency label at compile time — no deployment needed.
+</p>
+</div>
+
+<div class="slide">
+<h2>The Problem</h2>
+<p style="margin-bottom:30px;">Three sources of nondeterminism in distributed systems:</p>
+<table>
+<tr><th>Source</th><th>What differs across replicas</th><th>Example</th></tr>
+<tr><td><em>Ordering</em></td><td>Message arrival order</td><td>Two clients write concurrently</td></tr>
+<tr><td><em>Multiplicity</em></td><td>Which messages are duplicated</td><td>Network retry after partition</td></tr>
+<tr><td><em>Batching</em></td><td>Which elements land in which tick</td><td>Async message arrival timing</td></tr>
+</table>
+<p style="margin-top:20px;">Each can break consistency if not handled by the program's logic.</p>
+</div>
+
+<div class="slide">
+<h2>Consistency Labels</h2>
+<table>
+<tr><th>Label</th><th>Guarantee</th></tr>
+<tr><td class="green">SEQ_CONSISTENT</td><td>All replicas produce prefixes of the same deterministic sequence</td></tr>
+<tr><td class="green">PER_KEY_SEQ</td><td>Per key, all replicas produce the same sequence</td></tr>
+<tr><td class="green">CONVERGENT_MULTISET</td><td>All replicas converge to the same multiset</td></tr>
+<tr><td class="green">CONVERGENT_SET</td><td>All replicas converge to the same set</td></tr>
+<tr><td class="green">CONVERGENT_LATTICE</td><td>All replicas converge under a custom lattice order</td></tr>
+<tr><td style="color:#ffa726;">LOCAL</td><td>Each replica is future-monotone, but replicas may diverge</td></tr>
+<tr><td class="red">INCONSISTENT</td><td>Not future-monotone — outputs may contradict</td></tr>
+</table>
+</div>
+
+<div class="slide">
+<h2>Hydro's Stream Type System</h2>
+<p style="margin-bottom:20px;">Every stream carries three type-level properties:</p>
+<pre>Stream&lt;T, Location, <em>Boundedness</em>, <em>Ordering</em>, <em>Retry</em>&gt;</pre>
+<table style="margin-top:30px;">
+<tr><th>Property</th><th>Values</th><th>Meaning</th></tr>
+<tr><td>Ordering</td><td><code>TotalOrder</code> / <code>NoOrder</code></td><td>Are elements in a deterministic sequence?</td></tr>
+<tr><td>Retry</td><td><code>ExactlyOnce</code> / <code>AtLeastOnce</code></td><td>Can elements be duplicated?</td></tr>
+<tr><td>Boundedness</td><td><code>Bounded</code> / <code>Unbounded</code></td><td>Is the collection complete (tick-local)?</td></tr>
+</table>
+<p style="margin-top:20px;" class="dim">These propagate through the dataflow and constrain what operators are allowed.</p>
+</div>
+
+<div class="slide">
+<h2>What Hydro's Types Enforce</h2>
+<h3>Compile-time prevention of anomalies:</h3>
+<table>
+<tr><th>Anomaly</th><th>Type System Rule</th></tr>
+<tr><td>Non-commutative fold on unordered data</td><td><code>ValidCommutativityFor&lt;O&gt;</code>: NoOrder → must prove commutativity</td></tr>
+<tr><td>Non-idempotent fold on duplicated data</td><td><code>ValidIdempotenceFor&lt;R&gt;</code>: AtLeastOnce → must prove idempotency</td></tr>
+<tr><td>Scan on unordered input</td><td><code>O: IsOrdered</code>: scan requires TotalOrder</td></tr>
+<tr><td>Enumerate on unordered input</td><td><code>O: IsOrdered</code>: enumerate requires TotalOrder</td></tr>
+<tr><td>Sort/difference on incomplete data</td><td>Bounded input enforced</td></tr>
+</table>
+<p style="margin-top:25px;"><em>If it compiles, these anomalies cannot occur.</em></p>
+</div>
+
+<div class="slide">
+<h2>What Types Do NOT Enforce</h2>
+<p style="margin-bottom:25px;">The type system does not track:</p>
+<ul>
+<li><strong>Batch nondeterminism</strong> — <code>nondet!()</code> on batch means different replicas group elements into different ticks. Type says <code>Bounded</code> but contents vary.</li>
+<li style="margin-top:15px;"><strong>Fake ordering assertions</strong> — <code>assume_ordering(nondet!())</code> claims TotalOrder but actual order is nondeterministic.</li>
+<li style="margin-top:15px;"><strong>Fake retry assertions</strong> — Similar strengthening of ExactlyOnce.</li>
+</ul>
+<p style="margin-top:30px;">These create a <em>gap between the type and reality</em> that our analysis detects.</p>
+</div>
+
+<div class="slide">
+<h2>The Analysis: Three Nondet Flags</h2>
+<table>
+<tr><th>Flag</th><th>Set by</th><th>Resolved by</th></tr>
+<tr><td><code>ordering_nondet</code></td><td><code>ObserveNonDet</code> strengthening<br>NoOrder → TotalOrder</td><td>Commutative fold<br><span class="dim">(inferred from NoOrder input type)</span></td></tr>
+<tr><td><code>retry_nondet</code></td><td><code>ObserveNonDet</code> strengthening<br>AtLeastOnce → ExactlyOnce</td><td>Idempotent fold<br><span class="dim">(inferred from AtLeastOnce input type)</span></td></tr>
+<tr><td><code>batch_nondet</code></td><td><code>Batch</code> node with<br>Unbounded input</td><td><strong>Scan</strong> only<br><span class="dim">(the only associative operator)</span></td></tr>
+</table>
+</div>
+
+<div class="slide">
+<h2>Three Resolvers</h2>
+<div class="two-col">
+<div>
+<h3>Algebraic Properties</h3>
+<table>
+<tr><th>Property</th><th>Resolves</th></tr>
+<tr><td>Commutativity</td><td>Ordering nondet</td></tr>
+<tr><td>Idempotency</td><td>Multiplicity nondet</td></tr>
+<tr><td>Associativity</td><td>Batching nondet</td></tr>
+</table>
+</div>
+<div>
+<h3>Key Insight</h3>
+<p>Commutativity and idempotency are <em>enforced by the type system</em> — we infer them from input types.</p>
+<p style="margin-top:20px;">Only <em>associativity</em> (scan) is a semantic property we check independently.</p>
+</div>
+</div>
+</div>
+
+<div class="slide">
+<h2>Unresolved Flags → Labels</h2>
+<table>
+<tr><th>Situation</th><th>Result</th></tr>
+<tr><td><code>ordering_nondet</code> at non-commutative fold</td><td class="red">INCONSISTENT</td></tr>
+<tr><td><code>retry_nondet</code> at non-idempotent fold</td><td class="red">INCONSISTENT</td></tr>
+<tr><td><code>batch_nondet</code> at sink (unresolved)</td><td style="color:#ffa726;">LOCAL</td></tr>
+<tr><td>No flags, c+i fold in path</td><td class="green">CONVERGENT_LATTICE</td></tr>
+<tr><td>No flags, c-only fold, ExactlyOnce</td><td class="green">CONVERGENT_MULTISET</td></tr>
+<tr><td>No flags, TotalOrder+ExactlyOnce output</td><td class="green">SEQ_CONSISTENT</td></tr>
+</table>
+<pre style="margin-top:20px;">final = if INCONSISTENT       → INCONSISTENT
+        if batch_nondet       → LOCAL
+        else                  → min(max_level_cap, sink_type_level)</pre>
+</div>
+
+<div class="slide">
+<h2>Example: Local KVS → INCONSISTENT</h2>
+<pre>
+source → merge_unordered → <span class="red">assume_ordering(nondet!())</span>
+       → scan(string_concat)
+</pre>
+<ul style="margin-top:30px;">
+<li><code>assume_ordering(nondet!())</code>: sets <code class="red">ordering_nondet</code></li>
+<li><code>scan</code>: order-sensitive, not commutative → <span class="red"><strong>INCONSISTENT</strong></span></li>
+</ul>
+<p style="margin-top:30px;"><strong>Fix:</strong> Use a commutative fold (lattice merge) instead of scan on unordered data.</p>
+</div>
+
+<div class="slide">
+<h2>Example: Replicated KVS → CONVERGENT_LATTICE</h2>
+<pre>
+source → network(gossip, NoOrder) → batch → fold(max, c+i)
+</pre>
+<ul style="margin-top:30px;">
+<li>Fold input is <code>NoOrder</code> → type system enforces commutativity</li>
+<li>Fold input is <code>AtLeastOnce</code> → type system enforces idempotency</li>
+<li>c+i fold → caps to <span class="green"><strong>CONVERGENT_LATTICE</strong></span></li>
+</ul>
+<p style="margin-top:30px;">The lattice merge produces the same value regardless of message order or duplicates.</p>
+</div>
+
+<div class="slide">
+<h2>Example: MicroDB Journal → SEQ_CONSISTENT</h2>
+<pre>
+source → batch(nondet!) → all_ticks → <span class="green">scan(process_journal)</span>
+</pre>
+<ul style="margin-top:30px;">
+<li><code>batch</code> on Unbounded: sets <code style="color:#ffa726;">batch_nondet</code></li>
+<li><code>scan</code>: <em>associative</em> → clears <code>batch_nondet</code></li>
+<li>Output: TotalOrder + ExactlyOnce → <span class="green"><strong>SEQ_CONSISTENT</strong></span></li>
+</ul>
+<p style="margin-top:30px;">Scan absorbs batch nondeterminism: different partitionings produce the same accumulated state.</p>
+</div>
+
+<div class="slide">
+<h2>The Tool: <code>hydro-coord</code></h2>
+<pre style="font-size:1.0em;">
+# Generate IR from any Hydro program
+$ cargo run --example my_app -- --graph ir -o app.json
+
+# Run consistency analysis
+$ hydro-coord app.json
+  ✓ client_responses: CONVERGENT_LATTICE (goal: Lattice)
+  ✓ write_notifications: SEQ_CONSISTENT (goal: Prefix)
+  ✗ cache_output: INCONSISTENT (goal: —)
+
+# Verbose: proof trace with source locations
+$ hydro-coord -v app.json
+      (1) source discharged  src/service.rs:42
+      (2) batch preserved    src/service.rs:45
+      (3) fold_keyed failed — non-commutative fold with ordering
+          nondeterminism upstream  src/kvs.rs:222
+  ✗ cache_output: INCONSISTENT [(3)]
+      ↳ Lattice → CONVERGENT_LATTICE, blocked by: (3) ...
+</pre>
+</div>
+
+<div class="slide">
+<h2>Architecture</h2>
+<pre style="font-size:1.1em;">
+┌─────────────────┐         ┌──────────────┐         ┌───────────────┐
+│  Hydro Program  │────────▶│   IR JSON    │────────▶│  hydro-coord  │
+│  (Rust + Hydro) │  build  │  (serialized │  stdin  │  (standalone) │
+└─────────────────┘         │   dataflow)  │         └───────┬───────┘
+                            └──────────────┘                 │
+                                                             ▼
+                                                   ┌─────────────────┐
+                                                   │   Consistency   │
+                                                   │     Report      │
+                                                   └─────────────────┘
+</pre>
+<ul style="margin-top:30px;">
+<li>Rules defined in <code>rules.yaml</code> — auditable, single source of truth</li>
+<li>No dependency on Hydro at analysis time — works on any IR JSON</li>
+<li>Integrates with CI: fail build if observable sinks are INCONSISTENT</li>
+</ul>
+</div>
+
+<div class="slide">
+<h2>Three Layers of Defense</h2>
+<table>
+<tr><th>Layer</th><th>What it does</th><th>When</th></tr>
+<tr><td><strong>Hydro type system</strong></td><td>Prevents ordering/retry anomalies</td><td>Compile time</td></tr>
+<tr><td><strong>hydro-coord analysis</strong></td><td>Detects batch nondet, fake assertions</td><td>Post-compile (on IR)</td></tr>
+<tr><td><strong>Hydro simulator</strong></td><td>Confirms anomalies with counterexamples</td><td>Test time</td></tr>
+</table>
+<p style="margin-top:30px; font-size:1.2em; text-align:center;">
+Types prevent. Analysis predicts. Simulation confirms.
+</p>
+</div>
+
+<div class="slide">
+<h1 style="text-align:center; margin-top:20vh;">Summary</h1>
+<ul style="margin-top:40px; font-size:1.2em;">
+<li>Three nondeterminism sources: ordering, multiplicity, batching</li>
+<li>Three algebraic resolvers: commutativity, idempotency, associativity</li>
+<li>Hydro types handle ordering + multiplicity (compile-time)</li>
+<li>Our analysis handles batching + fake assertions (post-compile)</li>
+<li>Result: per-sink consistency labels with actionable fix suggestions</li>
+</ul>
+</div>
+
+<div class="nav">← → to navigate</div>
+
+<script>
+const slides = document.querySelectorAll('.slide');
+let current = 0;
+function show(n) {
+    slides[current].classList.remove('active');
+    current = Math.max(0, Math.min(n, slides.length - 1));
+    slides[current].classList.add('active');
+    document.querySelector('.nav').textContent = `${current + 1} / ${slides.length}  (← →)`;
+}
+document.addEventListener('keydown', e => {
+    if (e.key === 'ArrowRight' || e.key === ' ') show(current + 1);
+    if (e.key === 'ArrowLeft') show(current - 1);
+});
+show(0);
+</script>
+</body>
+</html>
