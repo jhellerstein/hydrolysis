@@ -100,7 +100,7 @@ Get a consistency label at compile time — no deployment needed.
 <ul>
 <li><strong>Batch nondeterminism</strong> — <code>nondet!()</code> on batch means different replicas group elements into different ticks. Type says <code>Bounded</code> but contents vary.</li>
 <li style="margin-top:15px;"><strong>Fake ordering assertions</strong> — <code>assume_ordering(nondet!())</code> claims TotalOrder but actual order is nondeterministic.</li>
-<li style="margin-top:15px;"><strong>Fake retry assertions</strong> — <code>assume_retries::<li style="margin-top:15px;"><strong>Fake retry assertions</strong> — Similar strengthening of ExactlyOnce.</li>lt;ExactlyOnce<li style="margin-top:15px;"><strong>Fake retry assertions</strong> — Similar strengthening of ExactlyOnce.</li>gt;(nondet!())</code> claims no duplicates when there might be.</li>
+<li style="margin-top:15px;"><strong>Fake retry assertions</strong> &mdash; <code>assume_retries::&lt;ExactlyOnce&gt;(nondet!())</code> claims no duplicates when there might be.</li>
 </ul>
 <p style="margin-top:30px;">These create a <em>gap between the type and reality</em> that our analysis detects.</p>
 </div>
