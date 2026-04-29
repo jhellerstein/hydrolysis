@@ -118,8 +118,8 @@ This talk focuses on the <em>middle layer</em> &mdash; what it checks and why.</
 <p style="margin-bottom:25px;">The type system does not track:</p>
 <ul>
 <li><strong>Batch nondeterminism</strong> — <code>nondet!()</code> on batch means different replicas group elements into different ticks. Type says <code>Bounded</code> but contents vary.</li>
-<li style="margin-top:15px;"><strong>Fake ordering assertions</strong> — <code>assume_ordering(nondet!())</code> claims TotalOrder but actual order is nondeterministic.</li>
-<li style="margin-top:15px;"><strong>Fake retry assertions</strong> &mdash; <code>assume_retries::&lt;ExactlyOnce&gt;(nondet!())</code> claims no duplicates when there might be.</li>
+<li style="margin-top:15px;"><strong>Untrusted ordering assertions</strong> — <code>assume_ordering(nondet!())</code> claims TotalOrder but actual order is nondeterministic.</li>
+<li style="margin-top:15px;"><strong>Untrusted retry assertions</strong> &mdash; <code>assume_retries::&lt;ExactlyOnce&gt;(nondet!())</code> claims no duplicates when there might be.</li>
 </ul>
 <p style="margin-top:30px;">These create a <em>gap between the type and reality</em> that our analysis detects.</p>
 </div>
