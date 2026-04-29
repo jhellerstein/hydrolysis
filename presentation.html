@@ -58,7 +58,7 @@ Get a consistency label at compile time — no deployment needed.
 <table>
 <tr><th>Layer</th><th>What it does</th><th>When</th></tr>
 <tr><td><strong>Hydro type system</strong></td><td>Prevents ordering/retry anomalies</td><td>Compile time</td></tr>
-<tr><td><strong>hydro-coord analysis</strong></td><td>Detects batch nondet, fake assertions</td><td>Post-compile (on IR)</td></tr>
+<tr><td><strong>hydro-coord analysis</strong></td><td>Detects batch nondet, fake assertions</td><td>Static (on IR; integratable into compiler)</td></tr>
 <tr><td><strong>Hydro simulator</strong></td><td>Confirms anomalies with counterexamples</td><td>Test time</td></tr>
 </table>
 <p style="margin-top:30px; font-size:1.15em;">
