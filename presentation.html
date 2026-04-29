@@ -172,7 +172,7 @@ source → merge_unordered → <span class="red">assume_ordering(nondet!())</spa
 <li><code>assume_ordering(nondet!())</code>: sets <code class="red">ordering_nondet</code></li>
 <li><code>scan</code>: order-sensitive, not commutative → <span class="red"><strong>INCONSISTENT</strong></span></li>
 </ul>
-<p style="margin-top:30px;"><strong>Fix:</strong> Use a commutative fold (lattice merge) instead of scan on unordered data.</p>
+<p style="margin-top:30px;"><strong>Fix:</strong> Either prove the ordering (remove <code>nondet!()</code>) or restructure to use a commutative accumulator (c+i fold in a cycle).</p>
 </div>
 
 <div class="slide">
