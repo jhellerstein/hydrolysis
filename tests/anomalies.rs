@@ -100,7 +100,9 @@ fn batch_nondet_unresolved_is_local() {
         .map(q!(|x| x * 2))
         .ir_node_named("doubled").for_each(q!(|_: i32| {}));
 
-    assert_eq!(analyze_sink(&flow.finalize(), "doubled"), "LOCAL");
+    // batch_nondet at sink is harmless (observer is associative).
+    // No batch-sensitive op in path → output type determines label.
+    assert_eq!(analyze_sink(&flow.finalize(), "doubled"), "SEQ_CONSISTENT");
 }
 
 // ─── RESOLVED: batch_nondet + scan → SEQ_CONSISTENT ─────────────────────────

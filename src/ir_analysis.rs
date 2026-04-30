@@ -296,15 +296,27 @@ fn apply_rule_effects(proof: &mut Proof, node: &HydroNode, rule: &rules::Operato
 fn analyze_fold<'a>(node: &'a HydroNode, cy: &Cycles, sh: &SharedIndex<'a>, rules: &RuleTable) -> Proof {
     let input = first_input(node).unwrap();
     let input_ck = &input.metadata().collection_kind;
-    let c = input_ck.order() == Some(&StreamOrder::NoOrder);
-    let i = input_ck.retry() == Some(&StreamRetry::AtLeastOnce);
 
+    // WORKAROUND for https://github.com/hydro-project/hydro/issues/2656:
+    // Hydro inserts ObserveNonDet (NoOrder→TotalOrder) before fold as simulator
+    // instrumentation. The fold IS commutative (type system enforced it).
+    // Look through the ObserveNonDet to derive c/i from the real input type.
+    let real_input_ck = if let HydroNode::ObserveNonDet { inner, .. } = input {
+        &inner.metadata().collection_kind
+    } else {
+        input_ck
+    };
+    let c = real_input_ck.order() == Some(&StreamOrder::NoOrder);
+    let i = real_input_ck.retry() == Some(&StreamRetry::AtLeastOnce);
     let mut proof = analyze_node(input, cy, sh, rules);
 
     // Sensitivity: batch_nondet at fold without c+i → INCONSISTENT
+    // Only c+i (lattice) folds are associative and tolerate batch_nondet.
+    // NOTE: on ExactlyOnce input, i cannot be derived from types alone.
+    // This is a known limitation — needs is_idempotent IR field.
     if proof.batch_nondet && !(c && i) {
         proof.inconsistent = true;
-        proof.inconsistent_reason = Some(format!("{}: batch nondeterminism at non-c+i fold", node.operator_name()));
+        proof.inconsistent_reason = Some(format!("{}: batch nondeterminism at non-c+i fold (c={}, i={})", node.operator_name(), c, i));
     }
     // Sensitivity: ordering/retry (same as scan)
     if proof.ordering_nondet && !c {

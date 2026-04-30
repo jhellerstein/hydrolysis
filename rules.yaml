@@ -120,6 +120,11 @@ scan:                { action: recurse, clears: { batch: true }, sensitivity: { 
 scan_async_blocking: { action: recurse, clears: { batch: true }, sensitivity: { ordering: fail, retry: fail } }
 
 # ─── ObserveNonDet (sets flags based on type strengthening) ──────────────────
+# WORKAROUND: ObserveNonDet immediately before a Fold/Reduce is simulator
+# instrumentation (allows exploring intermediate orderings). It does NOT
+# represent real nondeterminism — the fold's commutativity (enforced by the
+# type system) guarantees convergence. We skip setting ordering_nondet in
+# this case. Tracked by: https://github.com/hydro-project/hydro/issues/2656
 
 observe_nondet:      { action: recurse, custom: nondet }
 
