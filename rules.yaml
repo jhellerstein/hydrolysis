@@ -103,9 +103,11 @@ network:             { action: recurse }
 tee:                 { action: follow_shared }
 partition:           { action: follow_shared }
 
-# ─── Batch (sets batch_nondet when input is Unbounded) ────────────────────────
+# ─── Batch (sets batch_nondet when input is Unbounded and not Monotone)
+# Monotone singletons (from monotone fold) are safe to snapshot —
+# the value only grows, so different snapshot times give valid lower bounds. ────────────────────────
 
-batch:               { action: recurse, sets: { batch: unbounded_input } }
+batch:               { action: recurse, sets: { batch: unbounded_nonmonotone_input } }
 
 # ─── Batch-sensitive operators (FAIL if batch_nondet present) ─────────────────
 # These consume a bounded batch as a unit — different batch contents → different results.

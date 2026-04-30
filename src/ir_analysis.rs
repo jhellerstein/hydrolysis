@@ -251,9 +251,9 @@ fn apply_rule_effects(proof: &mut Proof, node: &HydroNode, rule: &rules::Operato
 
     // Sets
     if let Some(sets) = &rule.sets {
-        if sets.batch.as_deref() == Some("unbounded_input") {
+        if sets.batch.as_deref() == Some("unbounded_nonmonotone_input") {
             if let Some(inner) = first_input(node) {
-                if !inner.metadata().collection_kind.is_bounded() {
+                if !inner.metadata().collection_kind.is_bounded() && !inner.metadata().collection_kind.is_monotone() {
                     proof.batch_nondet = true;
                 }
             }

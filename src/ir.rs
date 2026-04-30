@@ -396,6 +396,14 @@ impl CollectionKind {
         )
     }
 
+
+    pub fn is_monotone(&self) -> bool {
+        matches!(
+            self,
+            CollectionKind::Singleton { bound: SingletonBoundKind::Monotonic, .. }
+            | CollectionKind::KeyedSingleton { bound: KeyedSingletonBoundKind::MonotonicValue, .. }
+        )
+    }
     pub fn order(&self) -> Option<&StreamOrder> {
         match self {
             CollectionKind::Stream { order, .. } => Some(order),
