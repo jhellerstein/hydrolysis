@@ -2,147 +2,96 @@
 # Coordination Analysis Rules
 # ═══════════════════════════════════════════════════════════════════════════════
 #
-# ─── CONSISTENCY ANOMALIES ────────────────────────────────────────────────────
+# ─── MODEL ────────────────────────────────────────────────────────────────────
 #
-# A consistency anomaly occurs when nondeterminism reaches an operator that
-# cannot tolerate it, causing different replicas to diverge.
+# Three nondet flags flow through the dataflow graph:
+#   ordering_nondet:  actual element order is nondeterministic despite type
+#   retry_nondet:     actual duplicates are nondeterministic despite type
+#   batch_nondet:     which elements are in this tick is nondeterministic
 #
-# There are three kinds of nondeterminism:
-#   1. Ordering:     elements arrive in different orders on different replicas
-#   2. Multiplicity: elements are duplicated differently on different replicas
-#   3. Batching:     elements are grouped into different ticks on different replicas
+# FLAGS ARE SET BY:
+#   ordering_nondet:  ObserveNonDet strengthening NoOrder→TotalOrder
+#   retry_nondet:     ObserveNonDet strengthening AtLeastOnce→ExactlyOnce
+#   batch_nondet:     Batch node with Unbounded input
 #
-# And three matching algebraic properties that resolve them:
-#   1. Commutativity: tolerates ordering nondeterminism
-#   2. Idempotency:   tolerates multiplicity nondeterminism
-#   3. Associativity: tolerates batching nondeterminism (scan only)
+# FLAGS ARE CLEARED BY:
+#   ordering_nondet:  commutative fold (inferred: input is NoOrder)
+#   retry_nondet:     idempotent fold (inferred: input is AtLeastOnce)
+#   batch_nondet:     scan (associative by definition)
 #
-# ─── WHAT HYDRO'S TYPE SYSTEM PREVENTS ────────────────────────────────────────
+# FLAGS CAUSE FAILURE (INCONSISTENT) AT:
+#   ordering_nondet:  non-commutative fold/scan (order-sensitive)
+#   retry_nondet:     non-idempotent fold/scan (multiplicity-sensitive)
+#   batch_nondet:     non-associative batch-sensitive op (fold, join, sort, enumerate)
 #
-# Hydro enforces at compile time:
+# batch_nondet AT SINK: harmless (output/observer is associative)
 #
-#   • fold/reduce on NoOrder input MUST be commutative
-#     (ValidCommutativityFor<O> trait bound)
-#     → Prevents: ordering nondet into non-commutative fold via type weakening
+# ─── HYDRO TYPE SYSTEM (what it prevents) ─────────────────────────────────────
 #
-#   • fold/reduce on AtLeastOnce input MUST be idempotent
-#     (ValidIdempotenceFor<R> trait bound)
-#     → Prevents: multiplicity nondet into non-idempotent fold via type weakening
-#
+#   • fold on NoOrder input MUST be commutative (ValidCommutativityFor<O>)
+#   • fold on AtLeastOnce input MUST be idempotent (ValidIdempotenceFor<R>)
 #   • scan requires TotalOrder + ExactlyOnce input
-#     (O: IsOrdered, R: IsExactlyOnce bounds)
-#     → Prevents: ordering/multiplicity nondet reaching scan
-#
 #   • enumerate requires TotalOrder + ExactlyOnce input
-#     → Prevents: nondeterministic enumeration indices
-#
 #   • sort, difference neg, anti_join neg require Bounded input
-#     → Prevents: operating on incomplete data
 #
-# ─── WHAT HYDRO DOES NOT PREVENT (what we must check) ─────────────────────────
+# Therefore ordering_nondet/retry_nondet can only arise via untrusted assertions
+# (assume_ordering/assume_retries with nondet!()).
 #
-# ObserveNonDet with trusted=false can STRENGTHEN type annotations beyond what
-# the data actually guarantees. This creates a gap between the type and reality:
+# ─── LABELS ───────────────────────────────────────────────────────────────────
 #
-#   • NoOrder → TotalOrder (assume_ordering with nondet!())
-#     Sets: ordering_nondet
-#     Meaning: type says TotalOrder but actual order is nondeterministic
-#     Anomaly: non-commutative fold downstream sees TotalOrder type,
-#              doesn't require commutativity, produces divergent results
-#     Resolved by: commutative fold (c flag)
+#   SEQ_CONSISTENT        TotalOrder + ExactlyOnce output, no failures
+#   PER_KEY_SEQ           KeyedStream→Stream interleaving (structural cap)
+#   CONVERGENT_MULTISET   NoOrder + ExactlyOnce output, no failures
+#   CONVERGENT_SET        NoOrder + AtLeastOnce output, no failures
+#   CONVERGENT_LATTICE    c+i fold in path (caps level)
+#   INCONSISTENT          nondet flag hit an intolerant operator
 #
-#   • AtLeastOnce → ExactlyOnce (assume_exactly_once with nondet!())
-#     Sets: retry_nondet
-#     Meaning: type says ExactlyOnce but duplicates may exist
-#     Anomaly: non-idempotent fold downstream sees ExactlyOnce type,
-#              doesn't require idempotency, produces divergent results
-#     Resolved by: idempotent fold (i flag)
+# ─── LEVEL FROM SINK OUTPUT TYPE ──────────────────────────────────────────────
 #
-#   • Batch node with Unbounded input
-#     Sets: batch_nondet (batch boundaries differ across replicas)
-#     Meaning: type says Bounded but batch contents differ across replicas
-#     Anomaly: any tick-local operator (fold, join, enumerate, sort) produces
-#              different results on different replicas
-#     Resolved by: scan (associative by definition)
-#     NOT resolved by: fold (tick-local, not associative across ticks)
+#   TotalOrder + ExactlyOnce     → SEQ_CONSISTENT
+#   TotalOrder + AtLeastOnce     → CONVERGENT_SET
+#   NoOrder + ExactlyOnce        → CONVERGENT_MULTISET
+#   NoOrder + AtLeastOnce        → CONVERGENT_SET
+#   Singleton/KeyedSingleton     → CONVERGENT_LATTICE
 #
-# ─── NONDET FLAGS ─────────────────────────────────────────────────────────────
+# ─── RULE FORMAT ──────────────────────────────────────────────────────────────
 #
-# Three flags tracked through the dataflow graph:
-#
-#   ordering_nondet:
-#     Set by:      ObserveNonDet (trusted=false) that strengthens NoOrder→TotalOrder
-#     Cleared by:  commutative fold/reduce (c flag)
-#     Failure:     non-commutative fold with ordering_nondet → INCONSISTENT
-#
-#   retry_nondet:
-#     Set by:      ObserveNonDet (trusted=false) that strengthens AtLeastOnce→ExactlyOnce
-#     Cleared by:  idempotent fold/reduce (i flag)
-#     Failure:     non-idempotent fold with retry_nondet → INCONSISTENT
-#
-#   batch_nondet:
-#     Set by:      Batch node with Unbounded input (batch boundaries are nondeterministic)
-#     Cleared by:  scan (the ONLY associative operator)
-#     Effect:      if unresolved at sink → LOCAL
-#
-# ─── LEVEL CAPS ───────────────────────────────────────────────────────────────
-#
-#   c+i fold:                      caps to CONVERGENT_LATTICE
-#   c-only fold (ExactlyOnce):     caps to CONVERGENT_MULTISET
-#   ObserveNonDet KeyedStream→Stream: caps to PER_KEY_SEQ_CONSISTENT
-#
-# ─── FINAL LABEL ──────────────────────────────────────────────────────────────
-#
-#   if ordering_nondet or retry_nondet unresolved at fold → INCONSISTENT
-#   if batch_nondet at sink                               → LOCAL
-#   else → min(max_level, sink_type_level)
-#
-#   sink_type_level (from output type):
-#     TotalOrder + ExactlyOnce     → SEQ_CONSISTENT
-#     TotalOrder + AtLeastOnce     → CONVERGENT_SET
-#     NoOrder + ExactlyOnce        → CONVERGENT_MULTISET
-#     NoOrder + AtLeastOnce        → CONVERGENT_SET
-#     Singleton/KeyedSingleton     → CONVERGENT_LATTICE
-#
-# ═══════════════════════════════════════════════════════════════════════════════
-#
-# OPERATOR RULES
-#
-# Most operators simply propagate all three nondet flags unchanged.
-# Only the following have special behavior:
-#
-#   ObserveNonDet: SETS flags based on type strengthening
-#   scan:          CLEARS batch_nondet (associative)
-#   fold/reduce:   CLEARS ordering_nondet if commutative
-#                  CLEARS retry_nondet if idempotent
-#                  PROPAGATES batch_nondet (tick-local, not associative)
-#                  FAILS if ordering_nondet and not commutative
-#                  FAILS if retry_nondet and not idempotent
+#   action: how to recurse (discharge, recurse, recurse_both, etc.)
+#   condition: precondition that must hold (bounded_input, right_bounded, neg_bounded)
+#   sensitivity: what nondet flags this operator cannot tolerate
+#     ordering: fail    → INCONSISTENT if ordering_nondet present
+#     retry: fail       → INCONSISTENT if retry_nondet present
+#     batch: fail       → INCONSISTENT if batch_nondet present
+#   clears: what nondet flags this operator resolves
+#     ordering: true    → clears ordering_nondet
+#     retry: true       → clears retry_nondet
+#     batch: true       → clears batch_nondet
+#   sets: what nondet flags this operator introduces
+#     batch: true       → sets batch_nondet (Batch with Unbounded input)
+#   cap_level: caps max_level (e.g. ConvergentLattice for c+i fold)
+#   custom: special logic (nondet for ObserveNonDet, fold for algebraic dispatch)
 #
 # ═══════════════════════════════════════════════════════════════════════════════
 
-# ─── Sources ─────────────────────────────────────────────────────────────────
+# ─── Sources (discharge — no upstream) ────────────────────────────────────────
 
 source:              { action: discharge }
 singleton_source:    { action: discharge }
 external_input:      { action: discharge }
 counter:             { action: discharge }
 
-# ─── Passthrough (propagate all flags) ───────────────────────────────────────
+# ─── Passthrough (propagate all flags, no sensitivity) ────────────────────────
 
 cast:                { action: recurse }
 begin_atomic:        { action: recurse }
 end_atomic:          { action: recurse }
 yield_concat:        { action: recurse }
-batch:               { action: recurse, phase2: { custom: batch } }
 map:                 { action: recurse }
 flat_map:            { action: recurse }
 flat_map_stream_blocking: { action: recurse }
 filter:              { action: recurse }
 filter_map:          { action: recurse }
 inspect:             { action: recurse }
-enumerate:           { action: recurse }
-unique:              { action: recurse }
 defer_tick:          { action: recurse }
 resolve_futures:     { action: recurse }
 resolve_futures_blocking: { action: recurse }
@@ -154,20 +103,31 @@ network:             { action: recurse }
 tee:                 { action: follow_shared }
 partition:           { action: follow_shared }
 
-# ─── Sort (bounded input enforced by type system) ────────────────────────────
+# ─── Batch (sets batch_nondet when input is Unbounded) ────────────────────────
 
-sort:                { action: discharge, condition: bounded_input }
+batch:               { action: recurse, sets: { batch: unbounded_input } }
 
-# ─── Scan (clears batch_nondet — associative by definition) ──────────────────
+# ─── Batch-sensitive operators (FAIL if batch_nondet present) ─────────────────
+# These consume a bounded batch as a unit — different batch contents → different results.
+# Note: fold is handled separately via algebraic dispatch.
 
-scan:                { action: recurse, phase2: { ordering_nondet: fail, retry_nondet: fail, batch_nondet: clear } }
-scan_async_blocking: { action: recurse, phase2: { ordering_nondet: fail, retry_nondet: fail, batch_nondet: clear } }
+sort:                { action: discharge, condition: bounded_input, sensitivity: { batch: fail } }
+enumerate:           { action: recurse, sensitivity: { batch: fail } }
+
+# ─── Scan (associative — clears batch_nondet, but sensitive to ordering/retry)
+
+scan:                { action: recurse, clears: { batch: true }, sensitivity: { ordering: fail, retry: fail } }
+scan_async_blocking: { action: recurse, clears: { batch: true }, sensitivity: { ordering: fail, retry: fail } }
 
 # ─── ObserveNonDet (sets flags based on type strengthening) ──────────────────
 
-observe_nondet:      { action: recurse, phase2: { custom: nondet } }
+observe_nondet:      { action: recurse, custom: nondet }
 
-# ─── Fold/Reduce (algebraic — clears/fails based on c/i flags) ───────────────
+# ─── Fold/Reduce (algebraic — behavior depends on c/i derived from input type)
+# Batch-sensitive: FAILS if batch_nondet and not c+i.
+# Clears ordering_nondet if commutative (input is NoOrder).
+# Clears retry_nondet if idempotent (input is AtLeastOnce).
+# Caps to CONVERGENT_LATTICE if c+i, CONVERGENT_MULTISET if c-only.
 
 fold:                { action: algebraic }
 fold_keyed:          { action: algebraic }
@@ -175,12 +135,12 @@ reduce:              { action: algebraic }
 reduce_keyed:        { action: algebraic }
 reduce_keyed_watermark: { action: algebraic }
 
-# ─── Two-input (merge flags from both sides) ─────────────────────────────────
+# ─── Join/CrossProduct (batch-sensitive — both inputs) ────────────────────────
 
-join:                { action: recurse_both }
-cross_product:       { action: recurse_both }
+join:                { action: recurse_both, sensitivity: { batch: fail } }
+cross_product:       { action: recurse_both, sensitivity: { batch: fail } }
 
-# ─── Asymmetric (recurse left only; right is bounded) ────────────────────────
+# ─── JoinHalf/JoinBounded (right bounded, left preserves) ────────────────────
 
 join_half:           { action: recurse_left, condition: right_bounded }
 join_bounded:        { action: recurse_left, condition: right_bounded }
@@ -194,7 +154,11 @@ cross_singleton:     { action: cross_singleton }
 chain:               { action: chain }
 chain_first:         { action: chain }
 
-# ─── Difference/AntiJoin (neg bounded by type system; recurse pos) ───────────
+# ─── Difference/AntiJoin (neg bounded; recurse pos only) ─────────────────────
 
 difference:          { action: recurse_pos, condition: neg_bounded }
 anti_join:           { action: recurse_pos, condition: neg_bounded }
+
+# ─── Unique (batch-sensitive — dedup depends on batch contents) ───────────────
+
+unique:              { action: recurse, sensitivity: { batch: fail } }

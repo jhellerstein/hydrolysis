@@ -1,4 +1,4 @@
-//! YAML-driven operator rules for coordination analysis.
+//! YAML-driven operator rules.
 
 use std::collections::HashMap;
 use serde::Deserialize;
@@ -9,26 +9,41 @@ pub struct OperatorRule {
     #[serde(default)]
     pub condition: Option<String>,
     #[serde(default)]
-    pub phase2: Option<Phase2>,
-}
-
-#[derive(Deserialize, Debug)]
-pub struct Phase2 {
-    /// Effect on ordering_nondet: "clear", "fail", or absent (propagate)
+    pub sensitivity: Option<Sensitivity>,
     #[serde(default)]
-    pub ordering_nondet: Option<String>,
-    /// Effect on retry_nondet: "clear", "fail", or absent (propagate)
+    pub clears: Option<Clears>,
     #[serde(default)]
-    pub retry_nondet: Option<String>,
-    /// Effect on batch_nondet: "clear", "fail", or absent (propagate)
-    #[serde(default)]
-    pub batch_nondet: Option<String>,
-    /// Cap max_level
+    pub sets: Option<Sets>,
     #[serde(default)]
     pub cap_level: Option<String>,
-    /// Custom logic identifier (only "nondet" for ObserveNonDet)
     #[serde(default)]
     pub custom: Option<String>,
+}
+
+#[derive(Deserialize, Debug, Default)]
+pub struct Sensitivity {
+    #[serde(default)]
+    pub ordering: Option<String>,
+    #[serde(default)]
+    pub retry: Option<String>,
+    #[serde(default)]
+    pub batch: Option<String>,
+}
+
+#[derive(Deserialize, Debug, Default)]
+pub struct Clears {
+    #[serde(default)]
+    pub ordering: Option<bool>,
+    #[serde(default)]
+    pub retry: Option<bool>,
+    #[serde(default)]
+    pub batch: Option<bool>,
+}
+
+#[derive(Deserialize, Debug, Default)]
+pub struct Sets {
+    #[serde(default)]
+    pub batch: Option<String>,
 }
 
 pub type RuleTable = HashMap<String, OperatorRule>;
