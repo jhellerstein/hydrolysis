@@ -114,7 +114,7 @@ batch:               { action: recurse, sets: { batch: unbounded_nonmonotone_inp
 # Note: fold is handled separately via algebraic dispatch.
 
 sort:                { action: discharge, condition: bounded_input, sensitivity: { batch: fail } }
-enumerate:           { action: recurse, sensitivity: { batch: fail } }
+enumerate:           { action: recurse, sensitivity: { batch: fail, ordering: fail } }
 
 # ─── Scan (associative — clears batch_nondet, but sensitive to ordering/retry)
 

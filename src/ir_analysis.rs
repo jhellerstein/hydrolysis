@@ -181,7 +181,7 @@ fn analyze_node<'a>(node: &'a HydroNode, cy: &Cycles, sh: &SharedIndex<'a>, rule
     // Dispatch action
     let mut proof = match rule.action.as_str() {
         "discharge" => Proof::at(node, "discharged", op),
-        "recurse" => analyze_node(first_input(node).unwrap(), cy, sh, rules).step(node),
+        "recurse" => match first_input(node) { Some(inp) => analyze_node(inp, cy, sh, rules).step(node), None => Proof::fail(node, "recurse: no input") },
         "recurse_both" => {
             let kids = children(node);
             let a = analyze_node(kids[0], cy, sh, rules);
@@ -295,17 +295,32 @@ fn apply_rule_effects(proof: &mut Proof, node: &HydroNode, rule: &rules::Operato
 
 fn analyze_fold<'a>(node: &'a HydroNode, cy: &Cycles, sh: &SharedIndex<'a>, rules: &RuleTable) -> Proof {
     let input = first_input(node).unwrap();
-    let input_ck = &input.metadata().collection_kind;
 
-    // WORKAROUND for https://github.com/hydro-project/hydro/issues/2656:
-    // Hydro inserts ObserveNonDet (NoOrder→TotalOrder) before fold as simulator
-    // instrumentation. The fold IS commutative (type system enforced it).
-    // Look through the ObserveNonDet to derive c/i from the real input type.
-    let real_input_ck = if let HydroNode::ObserveNonDet { inner, .. } = input {
-        &inner.metadata().collection_kind
-    } else {
-        input_ck
-    };
+    // Hydro's fold internally inserts ObserveNonDet nodes to assert commutativity
+    // (NoOrder→TotalOrder) and idempotency (AtLeastOnce→ExactlyOnce). These are
+    // the fold's own type-system enforcement — not real nondeterminism sources.
+    // We look through them to find the "real" input type and derive c/i from it.
+    //
+    // We only skip ObserveNonDet nodes that strengthen ordering or retry (the two
+    // patterns the fold inserts). We stop at structural conversions (e.g.,
+    // KeyedStream→Stream) which represent real architectural choices.
+    let mut real_input = input;
+    while let HydroNode::ObserveNonDet { inner, .. } = real_input {
+        let inner_ck = &inner.metadata().collection_kind;
+        let outer_ck = &real_input.metadata().collection_kind;
+        let is_ordering_assertion =
+            inner_ck.order() == Some(&StreamOrder::NoOrder)
+            && outer_ck.order() == Some(&StreamOrder::TotalOrder);
+        let is_retry_assertion =
+            inner_ck.retry() == Some(&StreamRetry::AtLeastOnce)
+            && outer_ck.retry() == Some(&StreamRetry::ExactlyOnce);
+        if is_ordering_assertion || is_retry_assertion {
+            real_input = inner;
+        } else {
+            break;
+        }
+    }
+    let real_input_ck = &real_input.metadata().collection_kind;
     let c = real_input_ck.order() == Some(&StreamOrder::NoOrder);
     let i = real_input_ck.retry() == Some(&StreamRetry::AtLeastOnce);
     let mut proof = analyze_node(input, cy, sh, rules);
@@ -328,16 +343,17 @@ fn analyze_fold<'a>(node: &'a HydroNode, cy: &Cycles, sh: &SharedIndex<'a>, rule
         proof.inconsistent_reason = Some(format!("{}: retry nondeterminism at non-idempotent fold", node.operator_name()));
     }
 
-    // Clears
+    // Clears: a commutative fold absorbs ordering nondeterminism,
+    // an idempotent fold absorbs retry nondeterminism,
+    // a c+i fold absorbs batch nondeterminism (lattice merge is associative).
     if c { proof.ordering_nondet = false; }
     if i { proof.retry_nondet = false; }
-    // c+i fold also resolves batch_nondet (lattice join converges regardless of batching)
     if c && i { proof.batch_nondet = false; }
 
     // Cap level
     if c && i {
         proof = proof.cap(Level::ConvergentLattice);
-    } else if c && input_ck.is_exactly_once() {
+    } else if c && real_input_ck.is_exactly_once() {
         proof = proof.cap(Level::ConvergentMultiset);
     }
 
@@ -354,15 +370,6 @@ fn check_condition(cond: &str, node: &HydroNode) -> bool {
             _ => false,
         },
         _ => true,
-    }
-}
-
-// ─── CollectionKind helpers ──────────────────────────────────────────────────
-
-trait CollectionKindExt { fn retry(&self) -> Option<&StreamRetry>; }
-impl CollectionKindExt for CollectionKind {
-    fn retry(&self) -> Option<&StreamRetry> {
-        match self { CollectionKind::Stream { retry, .. } => Some(retry), CollectionKind::KeyedStream { value_retry, .. } => Some(value_retry), _ => None }
     }
 }
 
@@ -399,12 +406,15 @@ pub fn analyze(ir: &HydroIr) -> CoordinationReport {
     let sh = build_shared_index(ir);
     let rules = rules::load_rules();
 
-    // Cycle fixpoint
+    // Cycle fixpoint: iterate until nondet flags stabilize.
+    // Flags propagate monotonically (false→true only), so this converges
+    // in at most N iterations where N = number of cycles.
     let mut cy = Cycles::new();
     for root in ir {
         if let HydroRoot::CycleSink { cycle_id, .. } = root { cy.insert(*cycle_id, Proof::new()); }
     }
-    loop {
+    let max_iterations = cy.len() + 1;
+    for _ in 0..max_iterations {
         let mut changed = false;
         for root in ir {
             if let HydroRoot::CycleSink { cycle_id, input, .. } = root {

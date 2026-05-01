@@ -424,6 +424,14 @@ impl CollectionKind {
             _ => true,
         }
     }
+
+    pub fn retry(&self) -> Option<&StreamRetry> {
+        match self {
+            CollectionKind::Stream { retry, .. } => Some(retry),
+            CollectionKind::KeyedStream { value_retry, .. } => Some(value_retry),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
