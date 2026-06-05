@@ -39,7 +39,7 @@ impl<'de> Deserialize<'de> for SharedNode {
 #[derive(Deserialize, Debug)]
 pub enum HydroRoot {
     ForEach {
-        f: String,
+        f: ExprString,
         input: Box<HydroNode>,
         op_metadata: OpMetadata,
     },
@@ -111,7 +111,7 @@ impl HydroRoot {
 pub enum HydroNode {
     Placeholder,
     Source { source: serde_json::Value, metadata: Metadata },
-    SingletonSource { value: String, #[serde(default)] first_tick_only: bool, metadata: Metadata },
+    SingletonSource { value: ExprString, #[serde(default)] first_tick_only: bool, metadata: Metadata },
     CycleSource { cycle_id: usize, metadata: Metadata },
     ExternalInput { metadata: Metadata, #[serde(flatten)] _rest: serde_json::Value },
     Counter { input: Box<HydroNode>, metadata: Metadata, #[serde(flatten)] _rest: serde_json::Value },
@@ -129,14 +129,15 @@ pub enum HydroNode {
 
     // Nondet
     ObserveNonDet { inner: Box<HydroNode>, trusted: bool, metadata: Metadata },
+    AssertIsConsistent { inner: Box<HydroNode>, trusted: bool, metadata: Metadata },
 
     // Element-wise
-    Map { f: String, input: Box<HydroNode>, metadata: Metadata },
-    FlatMap { f: String, input: Box<HydroNode>, metadata: Metadata },
-    FlatMapStreamBlocking { f: String, input: Box<HydroNode>, metadata: Metadata },
-    Filter { f: String, input: Box<HydroNode>, metadata: Metadata },
-    FilterMap { f: String, input: Box<HydroNode>, metadata: Metadata },
-    Inspect { f: String, input: Box<HydroNode>, metadata: Metadata },
+    Map { f: ExprString, input: Box<HydroNode>, metadata: Metadata },
+    FlatMap { f: ExprString, input: Box<HydroNode>, metadata: Metadata },
+    FlatMapStreamBlocking { f: ExprString, input: Box<HydroNode>, metadata: Metadata },
+    Filter { f: ExprString, input: Box<HydroNode>, metadata: Metadata },
+    FilterMap { f: ExprString, input: Box<HydroNode>, metadata: Metadata },
+    Inspect { f: ExprString, input: Box<HydroNode>, metadata: Metadata },
     Enumerate { input: Box<HydroNode>, metadata: Metadata, #[serde(flatten)] _rest: serde_json::Value },
     Unique { input: Box<HydroNode>, metadata: Metadata },
     Sort { input: Box<HydroNode>, metadata: Metadata },
@@ -159,13 +160,13 @@ pub enum HydroNode {
     AntiJoin { pos: Box<HydroNode>, neg: Box<HydroNode>, metadata: Metadata },
 
     // Aggregation
-    Fold { init: String, acc: String, input: Box<HydroNode>, #[serde(default)] is_commutative: bool, #[serde(default)] is_idempotent: bool, #[serde(default)] is_associative: bool, metadata: Metadata },
-    FoldKeyed { init: String, acc: String, input: Box<HydroNode>, #[serde(default)] is_commutative: bool, #[serde(default)] is_idempotent: bool, #[serde(default)] is_associative: bool, metadata: Metadata },
-    Reduce { f: String, input: Box<HydroNode>, #[serde(default)] is_commutative: bool, #[serde(default)] is_idempotent: bool, #[serde(default)] is_associative: bool, metadata: Metadata },
-    ReduceKeyed { f: String, input: Box<HydroNode>, #[serde(default)] is_commutative: bool, #[serde(default)] is_idempotent: bool, #[serde(default)] is_associative: bool, metadata: Metadata },
-    ReduceKeyedWatermark { f: String, input: Box<HydroNode>, watermark: Box<HydroNode>, #[serde(default)] is_commutative: bool, #[serde(default)] is_idempotent: bool, #[serde(default)] is_associative: bool, metadata: Metadata },
-    Scan { init: String, acc: String, input: Box<HydroNode>, metadata: Metadata },
-    ScanAsyncBlocking { init: String, acc: String, input: Box<HydroNode>, metadata: Metadata },
+    Fold { init: ExprString, acc: ExprString, input: Box<HydroNode>, #[serde(default)] is_commutative: bool, #[serde(default)] is_idempotent: bool, #[serde(default)] is_associative: bool, metadata: Metadata },
+    FoldKeyed { init: ExprString, acc: ExprString, input: Box<HydroNode>, #[serde(default)] is_commutative: bool, #[serde(default)] is_idempotent: bool, #[serde(default)] is_associative: bool, metadata: Metadata },
+    Reduce { f: ExprString, input: Box<HydroNode>, #[serde(default)] is_commutative: bool, #[serde(default)] is_idempotent: bool, #[serde(default)] is_associative: bool, metadata: Metadata },
+    ReduceKeyed { f: ExprString, input: Box<HydroNode>, #[serde(default)] is_commutative: bool, #[serde(default)] is_idempotent: bool, #[serde(default)] is_associative: bool, metadata: Metadata },
+    ReduceKeyedWatermark { f: ExprString, input: Box<HydroNode>, watermark: Box<HydroNode>, #[serde(default)] is_commutative: bool, #[serde(default)] is_idempotent: bool, #[serde(default)] is_associative: bool, metadata: Metadata },
+    Scan { init: ExprString, acc: ExprString, input: Box<HydroNode>, metadata: Metadata },
+    ScanAsyncBlocking { init: ExprString, acc: ExprString, input: Box<HydroNode>, metadata: Metadata },
 
     // Network
     Network {
@@ -194,6 +195,7 @@ impl HydroNode {
             | HydroNode::Tee { metadata, .. }
             | HydroNode::Partition { metadata, .. }
             | HydroNode::ObserveNonDet { metadata, .. }
+            | HydroNode::AssertIsConsistent { metadata, .. }
             | HydroNode::Map { metadata, .. }
             | HydroNode::FlatMap { metadata, .. }
             | HydroNode::FlatMapStreamBlocking { metadata, .. }
@@ -243,6 +245,7 @@ impl HydroNode {
             HydroNode::Tee { .. } => "tee",
             HydroNode::Partition { .. } => "partition",
             HydroNode::ObserveNonDet { .. } => "observe_nondet",
+            HydroNode::AssertIsConsistent { .. } => "assert_is_consistent",
             HydroNode::Map { .. } => "map",
             HydroNode::FlatMap { .. } => "flat_map",
             HydroNode::FlatMapStreamBlocking { .. } => "flat_map_stream_blocking",
@@ -456,3 +459,24 @@ pub enum NetworkingInfo {
 
 #[derive(Deserialize, Debug, Clone)]
 pub enum TcpFault { FailStop, Lossy, LossyDelayedForever }
+
+/// Deserializes a closure expression from either a plain string or {"expr": "...", "singleton_refs": [...]}.
+#[derive(Debug, Clone)]
+pub struct ExprString(pub String);
+
+impl<'de> Deserialize<'de> for ExprString {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let v: serde_json::Value = Deserialize::deserialize(deserializer)?;
+        match v {
+            serde_json::Value::String(s) => Ok(ExprString(s)),
+            serde_json::Value::Object(map) => {
+                let expr = map.get("expr")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                Ok(ExprString(expr))
+            }
+            _ => Ok(ExprString(String::new())),
+        }
+    }
+}

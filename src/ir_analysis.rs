@@ -47,7 +47,7 @@ fn children(node: &HydroNode) -> Vec<&HydroNode> {
         HydroNode::ReduceKeyedWatermark { input, watermark, .. } => vec![input, watermark],
         HydroNode::Cast { inner, .. } | HydroNode::BeginAtomic { inner, .. }
         | HydroNode::EndAtomic { inner, .. } | HydroNode::YieldConcat { inner, .. }
-        | HydroNode::Batch { inner, .. } | HydroNode::ObserveNonDet { inner, .. } => vec![inner],
+        | HydroNode::Batch { inner, .. } | HydroNode::ObserveNonDet { inner, .. } | HydroNode::AssertIsConsistent { inner, .. } => vec![inner],
         HydroNode::Chain { first, second, .. } | HydroNode::ChainFirst { first, second, .. } => vec![first, second],
         HydroNode::Join { left, right, .. } | HydroNode::JoinHalf { left, right, .. }
         | HydroNode::JoinBounded { left, right, .. }

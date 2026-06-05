@@ -169,3 +169,4 @@ anti_join:           { action: recurse_pos, condition: neg_bounded }
 # ─── Unique (batch-sensitive — dedup depends on batch contents) ───────────────
 
 unique:              { action: recurse, sensitivity: { batch: fail } }
+assert_is_consistent: { action: recurse }
